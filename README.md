@@ -11,13 +11,13 @@ Lunar Tracker is a 3D lunar sightline, phase, and urban building-obstruction vis
 ## Screenshots
 
 ### Interactive Resizable Demo
-![Lunar Tracker interactive demo showing oblique 3D buildings, smooth unobstructed street highlights, golden sightline, and phase-lit 3D Moon](docs/home-live-demo.jpg)
+![Lunar Tracker interactive demo showing oblique 3D buildings, smooth unobstructed street highlights, golden sightline, and phase-lit 3D Moon](docs/home-live-demo.png)
 
 ### Home Assistant Card & Visual Editor
-![Lunar Tracker Home Assistant card paired with its visual card editor showing customizable header, height mode, and status footer layouts](docs/ha-card-studio.jpg)
+![Lunar Tracker Home Assistant card paired with its visual card editor showing customizable header, height mode, and status footer layouts](docs/ha-card-studio.png)
 
 ### Portrait & Compact Card Framing
-![Vertical portrait Home Assistant card demonstrating oblique 3D viewport-safe framing and stacked status footer](docs/portrait-card-view.jpg)
+![Vertical portrait Home Assistant card demonstrating oblique 3D viewport-safe framing and stacked status footer](docs/portrait-card-view.png)
 
 ---
 
