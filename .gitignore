@@ -1,6 +1,8 @@
 node_modules/
 build/
 dist/
+dist-ha/
+lunar-tracker-card.zip
 coverage/
 .DS_Store
 *.log

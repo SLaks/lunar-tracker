@@ -213,16 +213,6 @@ export class LunarApp extends LitElement {
               class="hide-mobile"
               @click=${(e: Event) => {
                 e.preventDefault();
-                this.navigate('home', 'capabilities');
-              }}
-            >
-              Capabilities
-            </a>
-            <a
-              href="#/"
-              class="hide-mobile"
-              @click=${(e: Event) => {
-                e.preventDefault();
                 this.navigate('home', 'architecture');
               }}
             >

@@ -1,0 +1,214 @@
+name: CI, Pages & HACS Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Weekly scheduled validation recommended by HACS
+    - cron: '0 0 * * 0'
+  workflow_dispatch:
+    inputs:
+      deploy_pages:
+        description: 'Deploy showcase homepage to GitHub Pages'
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Optional version tag override (e.g. v1.1.0); auto-bumps patch if empty'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build homepage and Home Assistant bundles
+        run: npm run build:all
+
+  publish-pages:
+    name: Publish Homepage to GitHub Pages
+    needs: test
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy_pages == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build homepage for GitHub Pages
+        run: |
+          npx vite build --base="${{ steps.pages.outputs.base_path }}/"
+          cp dist/index.html dist/404.html
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  publish-hacs-release:
+    name: Publish Home Assistant Release for HACS
+    needs: test
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: hacs-release
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository with full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Home Assistant bundle
+        run: npm run build:ha
+
+      - name: Package HACS release archive
+        run: |
+          test -f dist-ha/lunar-tracker-card.js
+          (cd dist-ha && zip -r ../lunar-tracker-card.zip .)
+          unzip -l lunar-tracker-card.zip
+
+      - name: Compute next version and generate changelog
+        id: release
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          git fetch --tags --force
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+
+          if [ -n "$INPUT_RELEASE_TAG" ]; then
+            NEXT_TAG="$INPUT_RELEASE_TAG"
+          elif [[ "$PREV_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="$((BASH_REMATCH[3] + 1))"
+            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          else
+            NEXT_TAG="v1.0.0"
+          fi
+
+          {
+            echo "## What's Changed"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              COMMITS="$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s (%h) — %an')"
+              if [ -z "$COMMITS" ]; then
+                COMMITS="$(git log "${PREV_TAG}..HEAD" --pretty=format:'- %s (%h) — %an')"
+              fi
+            else
+              COMMITS="$(git log -n 20 --no-merges --pretty=format:'- %s (%h) — %an')"
+            fi
+
+            if [ -n "$COMMITS" ]; then
+              echo "$COMMITS"
+            else
+              echo "- Automated HACS release build"
+            fi
+
+            if [ -n "$PREV_TAG" ]; then
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${NEXT_TAG}"
+            fi
+          } > release-notes.md
+
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          cat release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          name: Lunar Tracker Card ${{ steps.release.outputs.tag }}
+          body_path: release-notes.md
+          files: lunar-tracker-card.zip
+
+  validate-hacs:
+    name: Validate HACS
+    needs:
+      - test
+      - publish-hacs-release
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      (needs.publish-hacs-release.result == 'success' || needs.publish-hacs-release.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run HACS validation
+        uses: hacs/action@main
+        with:
+          category: plugin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

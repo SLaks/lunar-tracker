@@ -88,7 +88,14 @@ Lunar Tracker is a 3D lunar sightline, phase, and urban building-obstruction vis
 
 ## Home Assistant Dashboard Card
 
-### Building & Installing the Home Assistant Bundle
+### Installing via HACS (Recommended)
+
+1. Open **HACS** in Home Assistant → **Frontend** → menu (`⋮`) → **Custom repositories**.
+2. Add this repository URL with category **Dashboard** (Lovelace plugin).
+3. Search for **Lunar Tracker Card** and click **Download**.
+4. HACS downloads and extracts `lunar-tracker-card.zip` (configured via `hacs.json` with `zip_release: true`), keeping the tiny `lunar-tracker-card.js` shell alongside its lazily-loaded `chunks/` and `assets/` worker files.
+
+### Building & Installing Manually
 
 Build the separate Home Assistant bundle with:
 
