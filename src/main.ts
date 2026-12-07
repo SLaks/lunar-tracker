@@ -3,7 +3,7 @@ import { customElement, property, query } from 'lit/decorators.js';
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { MapboxOverlay } from '@deck.gl/mapbox';
-import { LineLayer, ScatterplotLayer } from 'deck.gl';
+import { LineLayer, ScatterplotLayer } from '@deck.gl/layers';
 import { SimpleMeshLayer } from '@deck.gl/mesh-layers';
 import { LightingEffect, DirectionalLight, AmbientLight } from '@deck.gl/core';
 import { SphereGeometry } from '@luma.gl/engine';
