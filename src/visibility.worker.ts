@@ -15,6 +15,7 @@ export interface VisibilityWorkerRequest {
   moonAzimuthDeg: number;
   buildings: BuildingPrismLngLat[];
   streets: StreetCorridorLngLat[];
+  obstaclesSignature?: string;
 }
 
 export interface VisibilityWorkerResponse {
@@ -22,6 +23,9 @@ export interface VisibilityWorkerResponse {
   analysis: VisibilityAnalysisResult;
   closestBuilding: ClosestBuildingResult | null;
 }
+
+let cachedClosestKey = '';
+let cachedClosestBuilding: ClosestBuildingResult | null = null;
 
 self.onmessage = (event: MessageEvent<VisibilityWorkerRequest>) => {
   const {
@@ -32,6 +36,7 @@ self.onmessage = (event: MessageEvent<VisibilityWorkerRequest>) => {
     moonAzimuthDeg,
     buildings,
     streets,
+    obstaclesSignature,
   } = event.data;
 
   const analysis = analyzeMoonVisibility({
@@ -43,12 +48,23 @@ self.onmessage = (event: MessageEvent<VisibilityWorkerRequest>) => {
     streets,
   });
 
-  const closestBuilding = findClosestBuilding({
-    observerLat,
-    observerLng,
-    buildings,
-    outsetMeters: 0.15,
-  });
+  // Reuse cached closest building when only the time/moon angle changed at the same spot & obstacles
+  const closestKey = obstaclesSignature
+    ? `${observerLat.toFixed(6)}:${observerLng.toFixed(6)}:${obstaclesSignature}`
+    : '';
+  let closestBuilding: ClosestBuildingResult | null;
+  if (closestKey && closestKey === cachedClosestKey) {
+    closestBuilding = cachedClosestBuilding;
+  } else {
+    closestBuilding = findClosestBuilding({
+      observerLat,
+      observerLng,
+      buildings,
+      outsetMeters: 0.15,
+    });
+    cachedClosestKey = closestKey;
+    cachedClosestBuilding = closestBuilding;
+  }
 
   const response: VisibilityWorkerResponse = {
     jobId,

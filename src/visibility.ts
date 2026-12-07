@@ -400,6 +400,8 @@ export function outsetRing2D(ring: Ring2D, outsetMeters: number): Ring2D {
   return out;
 }
 
+const RAY_CROSSINGS_SCRATCH: number[] = [];
+
 /**
  * Tests whether a 3D ray from (ox, oy, oz) in unit horizontal direction (hx, hy)
  * with slope tanAlt = dz / horizontalDist intersects an extruded 2D polygon prism.
@@ -412,21 +414,63 @@ export function intersectRayWithBuildingPrism(
   hx: number,
   hy: number,
   tanAlt: number,
-  prism: LocalBuildingPrism
+  prism: LocalBuildingPrism,
+  maxDistance = Infinity
 ): number | null {
-  if (tanAlt <= 0) return null;
+  if (tanAlt <= 0 || oz > prism.height) return null;
 
-  const rings = prism.holes.length > 0 ? [prism.outerRing, ...prism.holes] : [prism.outerRing];
-  const crossings: number[] = [];
+  // Fast 2D ray-AABB slab test + vertical elevation rejection before edge loops
+  let tMin = 0;
+  let tMax = maxDistance;
+  const eps = 1e-6;
+
+  if (Math.abs(hx) < 1e-12) {
+    if (ox < prism.xMin - eps || ox > prism.xMax + eps) return null;
+  } else {
+    const invHx = 1 / hx;
+    let t1 = (prism.xMin - eps - ox) * invHx;
+    let t2 = (prism.xMax + eps - ox) * invHx;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return null;
+  }
+
+  if (Math.abs(hy) < 1e-12) {
+    if (oy < prism.yMin - eps || oy > prism.yMax + eps) return null;
+  } else {
+    const invHy = 1 / hy;
+    let t1 = (prism.yMin - eps - oy) * invHy;
+    let t2 = (prism.yMax + eps - oy) * invHy;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return null;
+  }
+
+  if (oz + tMin * tanAlt > prism.height + eps) return null;
+  if (tMax < Infinity && oz + tMax * tanAlt < prism.minHeight - eps) return null;
+
+  const crossings = RAY_CROSSINGS_SCRATCH;
+  crossings.length = 0;
   let behindCount = 0;
 
-  // Normal perpendicular to ray direction H = (hx, hy): N = (-hy, hx)
-  for (const ring of rings) {
+  const processRing = (ring: [number, number][]) => {
     const n = ring.length;
-    if (n < 3) continue;
+    if (n < 3) return;
     for (let i = 0, j = n - 1; i < n; j = i++) {
-      const [ax, ay] = ring[j];
-      const [bx, by] = ring[i];
+      const ax = ring[j][0];
+      const ay = ring[j][1];
+      const bx = ring[i][0];
+      const by = ring[i][1];
       const dA = (ax - ox) * -hy + (ay - oy) * hx;
       const dB = (bx - ox) * -hy + (by - oy) * hx;
 
@@ -444,21 +488,37 @@ export function intersectRayWithBuildingPrism(
         }
       }
     }
+  };
+
+  processRing(prism.outerRing);
+  const holeCount = prism.holes.length;
+  for (let h = 0; h < holeCount; h++) {
+    processRing(prism.holes[h]);
   }
 
-  if (behindCount % 2 === 1) {
+  if ((behindCount & 1) === 1) {
     crossings.push(0);
   }
 
-  if (crossings.length < 2) return null;
-  crossings.sort((a, b) => a - b);
+  const len = crossings.length;
+  if (len < 2) return null;
+  if (len === 2) {
+    if (crossings[0] > crossings[1]) {
+      const tmp = crossings[0];
+      crossings[0] = crossings[1];
+      crossings[1] = tmp;
+    }
+  } else {
+    crossings.sort((a, b) => a - b);
+  }
 
   let earliestHit: number | null = null;
-  const pairCount = Math.floor(crossings.length / 2);
+  const pairCount = len >> 1;
   for (let k = 0; k < pairCount; k++) {
     const sEnter = crossings[2 * k];
     const sExit = crossings[2 * k + 1];
     if (sExit <= 0) continue;
+    if (sEnter >= maxDistance) break;
 
     const zEnter = oz + sEnter * tanAlt;
     const zExit = oz + sExit * tanAlt;
@@ -468,7 +528,7 @@ export function intersectRayWithBuildingPrism(
         zEnter >= prism.minHeight
           ? sEnter
           : Math.max(sEnter, (prism.minHeight - oz) / tanAlt);
-      if (earliestHit === null || sHit < earliestHit) {
+      if (sHit < maxDistance && (earliestHit === null || sHit < earliestHit)) {
         earliestHit = sHit;
       }
     }
@@ -714,14 +774,33 @@ function buildBuildingShadowPolygons(
   for (const ring of allRings) {
     const n = ring.length;
     for (let i = 0, j = n - 1; i < n; j = i++) {
-      const [ax, ay] = ring[j];
-      const [bx, by] = ring[i];
+      const ax = ring[j][0];
+      const ay = ring[j][1];
+      const bx = ring[i][0];
+      const by = ring[i][1];
+      const x1 = ax + lowShiftX;
+      const y1 = ay + lowShiftY;
+      const x2 = bx + lowShiftX;
+      const y2 = by + lowShiftY;
+      const x3 = bx + highShiftX;
+      const y3 = by + highShiftY;
+      const x4 = ax + highShiftX;
+      const y4 = ay + highShiftY;
+      // Skip shadow quads completely outside the search radius circle
+      if (
+        Math.max(x1, x2, x3, x4) < -searchRadiusMeters ||
+        Math.min(x1, x2, x3, x4) > searchRadiusMeters ||
+        Math.max(y1, y2, y3, y4) < -searchRadiusMeters ||
+        Math.min(y1, y2, y3, y4) > searchRadiusMeters
+      ) {
+        continue;
+      }
       const quad = cleanClosedRing(
         [
-          [ax + lowShiftX, ay + lowShiftY],
-          [bx + lowShiftX, by + lowShiftY],
-          [bx + highShiftX, by + highShiftY],
-          [ax + highShiftX, ay + highShiftY],
+          [x1, y1],
+          [x2, y2],
+          [x3, y3],
+          [x4, y4],
         ],
         0.05
       );
@@ -769,8 +848,9 @@ function computeMultiPolyArea(multiPoly: MultiPoly2D): number {
 }
 
 /**
- * Computes a stable signature of only the obstacles near the observer so panning/zooming
- * far-away tiles does not trigger redundant visibility recomputations or GeoJSON flashes.
+ * Computes a stable signature of only the obstacles near the observer in a single
+ * allocation-free pass so panning/zooming far-away tiles does not trigger redundant
+ * visibility recomputations or GeoJSON flashes.
  */
 export function computeLocalObstaclesSignature(params: {
   observerLat: number;
@@ -789,39 +869,124 @@ export function computeLocalObstaclesSignature(params: {
     searchRadiusMeters = 150,
   } = params;
   const metersPerDegLng = getMetersPerDegLng(observerLat);
-  const localPrisms = buildLocalPrisms(
-    buildings,
-    observerLng,
-    observerLat,
-    metersPerDegLng,
-    maxBuildingRangeMeters
-  );
-  const { segments, polygons } = buildLocalStreets(
-    streets,
-    observerLng,
-    observerLat,
-    metersPerDegLng,
-    searchRadiusMeters + 10
-  );
+  const streetPad = searchRadiusMeters + 10;
 
+  let bCount = 0;
   let bHash = 0;
-  for (const p of localPrisms) {
+  const seenBuildings = new Set<string>();
+  for (let bi = 0; bi < buildings.length; bi++) {
+    const b = buildings[bi];
+    const ring = b.outerRing;
+    const n = ring.length;
+    if (n < 3 || b.height <= b.minHeight) continue;
+
+    let xMin = Infinity;
+    let xMax = -Infinity;
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const x = (ring[i][0] - observerLng) * metersPerDegLng;
+      const y = (ring[i][1] - observerLat) * METERS_PER_DEGREE_LAT;
+      if (x < xMin) xMin = x;
+      if (x > xMax) xMax = x;
+      if (y < yMin) yMin = y;
+      if (y > yMax) yMax = y;
+    }
+
+    if (
+      xMax < -maxBuildingRangeMeters ||
+      xMin > maxBuildingRangeMeters ||
+      yMax < -maxBuildingRangeMeters ||
+      yMin > maxBuildingRangeMeters
+    ) {
+      continue;
+    }
+
+    const dedupKey = `${Math.round(xMin * 2)}:${Math.round(xMax * 2)}:${Math.round(yMin * 2)}:${Math.round(yMax * 2)}:${Math.round(b.height * 2)}:${Math.round(b.minHeight * 2)}:${n}`;
+    if (seenBuildings.has(dedupKey)) continue;
+    seenBuildings.add(dedupKey);
+
+    bCount++;
     const h =
-      (Math.round(p.xMin) * 73856093) ^
-      (Math.round(p.yMin) * 19349663) ^
-      (Math.round(p.height) * 83492791);
+      (Math.round(xMin) * 73856093) ^
+      (Math.round(yMin) * 19349663) ^
+      (Math.round(b.height) * 83492791);
     bHash = (bHash + h) | 0;
   }
+
+  let segCount = 0;
+  let polyCount = 0;
   let sHash = 0;
-  for (const s of segments) {
-    const h =
-      (Math.round(s.ax + s.bx) * 73856093) ^
-      (Math.round(s.ay + s.by) * 19349663) ^
-      (Math.round(s.halfWidth * 10) * 83492791);
-    sHash = (sHash + h) | 0;
+  const seenSegs = new Set<string>();
+  for (let si = 0; si < streets.length; si++) {
+    const s = streets[si];
+    const hw = s.halfWidthMeters;
+    for (let li = 0; li < s.lines.length; li++) {
+      const line = s.lines[li];
+      if (line.length < 2) continue;
+      let prevX = (line[0][0] - observerLng) * metersPerDegLng;
+      let prevY = (line[0][1] - observerLat) * METERS_PER_DEGREE_LAT;
+      for (let i = 1; i < line.length; i++) {
+        const currX = (line[i][0] - observerLng) * metersPerDegLng;
+        const currY = (line[i][1] - observerLat) * METERS_PER_DEGREE_LAT;
+        const xMin = (prevX < currX ? prevX : currX) - hw;
+        const xMax = (prevX > currX ? prevX : currX) + hw;
+        const yMin = (prevY < currY ? prevY : currY) - hw;
+        const yMax = (prevY > currY ? prevY : currY) + hw;
+        if (xMax >= -streetPad && xMin <= streetPad && yMax >= -streetPad && yMin <= streetPad) {
+          const axQ = Math.round(prevX * 10);
+          const ayQ = Math.round(prevY * 10);
+          const bxQ = Math.round(currX * 10);
+          const byQ = Math.round(currY * 10);
+          const forward = axQ < bxQ || (axQ === bxQ && ayQ <= byQ);
+          const key = forward
+            ? `${axQ}:${ayQ}:${bxQ}:${byQ}:${hw}`
+            : `${bxQ}:${byQ}:${axQ}:${ayQ}:${hw}`;
+          if (!seenSegs.has(key)) {
+            seenSegs.add(key);
+            segCount++;
+            const h =
+              (Math.round(prevX + currX) * 73856093) ^
+              (Math.round(prevY + currY) * 19349663) ^
+              (Math.round(hw * 10) * 83492791);
+            sHash = (sHash + h) | 0;
+          }
+        }
+        prevX = currX;
+        prevY = currY;
+      }
+    }
+
+    if (s.polygons) {
+      for (let pi = 0; pi < s.polygons.length; pi++) {
+        const poly = s.polygons[pi];
+        if (poly.length === 0) continue;
+        let xMin = Infinity;
+        let xMax = -Infinity;
+        let yMin = Infinity;
+        let yMax = -Infinity;
+        let hasValidRing = false;
+        for (let ri = 0; ri < poly.length; ri++) {
+          const ring = poly[ri];
+          if (ring.length < 3) continue;
+          hasValidRing = true;
+          for (let i = 0; i < ring.length; i++) {
+            const x = (ring[i][0] - observerLng) * metersPerDegLng;
+            const y = (ring[i][1] - observerLat) * METERS_PER_DEGREE_LAT;
+            if (x < xMin) xMin = x;
+            if (x > xMax) xMax = x;
+            if (y < yMin) yMin = y;
+            if (y > yMax) yMax = y;
+          }
+        }
+        if (hasValidRing && xMax >= -streetPad && xMin <= streetPad && yMax >= -streetPad && yMin <= streetPad) {
+          polyCount++;
+        }
+      }
+    }
   }
 
-  return `${localPrisms.length}:${bHash}:${segments.length}:${polygons.length}:${sHash}`;
+  return `${bCount}:${bHash}:${segCount}:${polyCount}:${sHash}`;
 }
 
 export function analyzeMoonVisibility(params: {
@@ -895,7 +1060,8 @@ export function analyzeMoonVisibility(params: {
       hx,
       hy,
       tanAlt,
-      prism
+      prism,
+      firstHitDistanceMeters ?? Infinity
     );
     if (hit !== null && (firstHitDistanceMeters === null || hit < firstHitDistanceMeters)) {
       firstHitDistanceMeters = hit;
@@ -1050,26 +1216,33 @@ export function findClosestBuilding(params: {
   let bestDistSq = maxRangeMeters * maxRangeMeters;
 
   for (const b of buildings) {
-    if (b.outerRing.length < 3 || b.height <= b.minHeight) continue;
+    const ring = b.outerRing;
+    const n = ring.length;
+    if (n < 3 || b.height <= b.minHeight) continue;
 
+    // Scalar AABB pre-check eliminates >95% of buildings without allocating any arrays
     let xMin = Infinity;
     let xMax = -Infinity;
     let yMin = Infinity;
     let yMax = -Infinity;
-    const localOuter: [number, number][] = b.outerRing.map(([lng, lat]) => {
-      const [x, y] = lngLatToLocalMeters(lng, lat, observerLng, observerLat, metersPerDegLng);
+    for (let i = 0; i < n; i++) {
+      const x = (ring[i][0] - observerLng) * metersPerDegLng;
+      const y = (ring[i][1] - observerLat) * METERS_PER_DEGREE_LAT;
       if (x < xMin) xMin = x;
       if (x > xMax) xMax = x;
       if (y < yMin) yMin = y;
       if (y > yMax) yMax = y;
-      return [x, y];
-    });
+    }
 
     const dxBox = 0 < xMin ? xMin : 0 > xMax ? -xMax : 0;
     const dyBox = 0 < yMin ? yMin : 0 > yMax ? -yMax : 0;
     if (dxBox * dxBox + dyBox * dyBox >= bestDistSq) {
       continue;
     }
+
+    const localOuter: [number, number][] = ring.map(([lng, lat]) =>
+      lngLatToLocalMeters(lng, lat, observerLng, observerLat, metersPerDegLng)
+    );
 
     const localHoles = (b.holes ?? [])
       .filter((h) => h.length >= 3)
@@ -1240,7 +1413,8 @@ export function createCameraOcclusionChecker(params: {
         hx,
         hy,
         tanAlt,
-        prism
+        prism,
+        horizDist - 0.5
       );
       // Treat any hit along the segment between initial spot and camera as occlusion
       if (hit !== null && hit < horizDist - 0.5) {

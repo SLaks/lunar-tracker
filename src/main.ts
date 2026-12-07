@@ -49,6 +49,17 @@ const getLineTarget = (d: { targetPosition: [number, number, number] }) => d.tar
 const getPointPosition = (d: { position: [number, number, number] }) => d.position;
 const getMoonTransformMatrix = (d: { transformMatrix: number[] }) => d.transformMatrix;
 
+// Stable module-level color tuples so deck.gl shallow prop checks never trigger redundant buffer uploads
+const LINE_COLOR_OBSTRUCTED: [number, number, number, number] = [249, 115, 22, 220];
+const LINE_COLOR_CLEAR: [number, number, number, number] = [253, 224, 71, 200];
+const HALO_FILL_COLOR: [number, number, number, number] = [210, 228, 255, 28];
+const HALO_LINE_COLOR: [number, number, number, number] = [226, 238, 255, 90];
+const MOON_TINT_COLOR: [number, number, number] = [255, 255, 255];
+const ORIGIN_FILL_COLOR: [number, number, number, number] = [56, 189, 248, 255];
+const ORIGIN_LINE_COLOR: [number, number, number, number] = [255, 255, 255, 235];
+const HIT_FILL_COLOR: [number, number, number, number] = [239, 68, 68, 255];
+const HIT_LINE_COLOR: [number, number, number, number] = [255, 255, 255, 220];
+
 // Subtle earthshine ambient + crisp diffuse lighting for clear lunar phase & surface legibility
 const MOON_MATERIAL = {
   ambient: 0.24,
@@ -333,7 +344,7 @@ export class MoonMap extends LitElement {
   private visibilityWorker?: Worker;
   private latestJobId = 0;
 
-  // Cached astronomical & lighting state so camera frames stay O(1) with zero DOM churn
+  // Cached astronomical, lighting, layout & layer data so 60fps camera frames do zero DOM reads or redundant GPU uploads
   private cachedAstroState?: MoonAndSunState;
   private cachedLightingEffect?: LightingEffect;
   private cachedLightingKey = '';
@@ -341,6 +352,28 @@ export class MoonMap extends LitElement {
   private cachedElevationLocationKey = '';
   private lastCameraRenderKey = '';
   private cameraRafId?: number;
+  private resizeObserver?: ResizeObserver;
+  private cachedViewportWidth = 0;
+  private cachedViewportHeight = 0;
+  private cachedControlsBounds?: { leftPx: number; topPx: number };
+
+  private cachedOriginKey = '';
+  private cachedOriginData: Array<{ position: [number, number, number] }> = [];
+  private cachedLineKey = '';
+  private cachedLineData: Array<{
+    sourcePosition: [number, number, number];
+    targetPosition: [number, number, number];
+  }> = [];
+  private cachedHaloKey = '';
+  private cachedHaloData: Array<{ position: [number, number, number] }> = [];
+  private cachedSphereKey = '';
+  private cachedSphereData: Array<{
+    position: [number, number, number];
+    transformMatrix: number[];
+  }> = [];
+  private cachedHitKey = '';
+  private cachedHitData: Array<{ position: [number, number, number] }> = [];
+  private lastClosestBuildingKey = '';
 
   private lastVisibilityKey = '';
   private firstHitDistanceMeters: number | null = null;
@@ -364,6 +397,8 @@ export class MoonMap extends LitElement {
     this.customDate = formatLocalDate(now);
     this.customTime = formatLocalTime(now);
 
+    this.refreshLayoutMetrics();
+    this.initResizeObserver();
     this.fallbackMoonTexture = createFallbackMoonTexture();
     this.preloadMoonTexture();
     this.initVisibilityWorker();
@@ -371,6 +406,12 @@ export class MoonMap extends LitElement {
     this.updateMoonPosition(true, false);
     // Update every half hour (30 * 60 * 1000 ms)
     this.intervalId = window.setInterval(() => this.updateMoonPosition(true, false), 30 * 60 * 1000);
+  }
+
+  updated(changedProperties: Map<PropertyKey, unknown>) {
+    if (changedProperties.has('overrideTime')) {
+      this.refreshLayoutMetrics();
+    }
   }
 
   disconnectedCallback() {
@@ -384,12 +425,55 @@ export class MoonMap extends LitElement {
     if (this.cameraRafId !== undefined) {
       cancelAnimationFrame(this.cameraRafId);
     }
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = undefined;
+    }
     if (this.visibilityWorker) {
       this.visibilityWorker.terminate();
       this.visibilityWorker = undefined;
     }
+    if (this.deckOverlay) {
+      this.deckOverlay.finalize();
+      this.deckOverlay = undefined;
+    }
     if (this.map) {
       this.map.remove();
+    }
+  }
+
+  private initResizeObserver() {
+    if (typeof ResizeObserver === 'undefined') return;
+    this.resizeObserver = new ResizeObserver(() => {
+      this.refreshLayoutMetrics();
+    });
+    if (this.mapContainer) {
+      this.resizeObserver.observe(this.mapContainer);
+    }
+    const controlsEl = this.shadowRoot?.querySelector('.controls');
+    if (controlsEl) {
+      this.resizeObserver.observe(controlsEl);
+    }
+  }
+
+  private refreshLayoutMetrics() {
+    if (this.mapContainer) {
+      const w = this.mapContainer.clientWidth;
+      const h = this.mapContainer.clientHeight;
+      if (w > 0 && h > 0) {
+        this.cachedViewportWidth = w;
+        this.cachedViewportHeight = h;
+      }
+    }
+    const el = this.shadowRoot?.querySelector('.controls');
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this.cachedControlsBounds = {
+          leftPx: Math.ceil(rect.right),
+          topPx: Math.ceil(rect.bottom),
+        };
+      }
     }
   }
 
@@ -404,8 +488,8 @@ export class MoonMap extends LitElement {
   }
 
   private getViewportMetrics(): { width: number; height: number; fovDeg: number } {
-    const width = this.mapContainer?.clientWidth || window.innerWidth || 1024;
-    const height = this.mapContainer?.clientHeight || window.innerHeight || 768;
+    const width = this.cachedViewportWidth || this.mapContainer?.clientWidth || window.innerWidth || 1024;
+    const height = this.cachedViewportHeight || this.mapContainer?.clientHeight || window.innerHeight || 768;
     const rawFov = (this.map as { transform?: { fov?: number } } | undefined)?.transform?.fov;
     const fovDeg = typeof rawFov === 'number' && rawFov > 10 && rawFov < 120 ? rawFov : 36.87;
     return { width, height, fovDeg };
@@ -416,6 +500,8 @@ export class MoonMap extends LitElement {
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       this.moonTextureImage = img;
+      // Release the procedural fallback canvas once the full lunar texture is ready
+      this.fallbackMoonTexture = undefined;
       this.renderDeckLayers();
     };
     img.src = MOON_TEXTURE_URL;
@@ -465,10 +551,17 @@ export class MoonMap extends LitElement {
       | maplibregl.GeoJSONSource
       | undefined;
     if (closestSource) {
-      closestSource.setData({
-        type: 'FeatureCollection',
-        features: closestBuilding ? [closestBuilding.feature as GeoJSON.Feature] : [],
-      });
+      const firstPt = closestBuilding?.feature.geometry.coordinates[0]?.[0];
+      const closestKey = closestBuilding
+        ? `${closestBuilding.distanceMeters.toFixed(2)}:${closestBuilding.feature.properties.height}:${firstPt?.[0]?.toFixed(6) ?? ''}:${firstPt?.[1]?.toFixed(6) ?? ''}`
+        : 'none';
+      if (closestKey !== this.lastClosestBuildingKey) {
+        this.lastClosestBuildingKey = closestKey;
+        closestSource.setData({
+          type: 'FeatureCollection',
+          features: closestBuilding ? [closestBuilding.feature as GeoJSON.Feature] : [],
+        });
+      }
     }
 
     if (obstructedChanged) {
@@ -683,6 +776,7 @@ export class MoonMap extends LitElement {
     });
 
     this.map.on('resize', () => {
+      this.refreshLayoutMetrics();
       if (!this.userHasMovedCamera && this.cachedAstroState) {
         this.frameCameraForMoon(this.cachedAstroState, false);
       }
@@ -696,7 +790,10 @@ export class MoonMap extends LitElement {
 
     this.map.on('sourcedata', (e) => {
       if (e.sourceId === 'openmaptiles' && e.isSourceLoaded) {
-        this.scheduleVisibilityCheck(false);
+        // Defer obstacle extraction while actively panning/zooming; moveend runs it immediately after
+        if (!this.map?.isMoving()) {
+          this.scheduleVisibilityCheck(false);
+        }
       } else if (e.sourceId === 'terrainSource' && e.isSourceLoaded) {
         if (this.sampleGroundElevationIfChanged()) {
           this.renderDeckLayers();
@@ -718,17 +815,11 @@ export class MoonMap extends LitElement {
   }
 
   private getControlsSafeBounds(): { leftPx: number; topPx: number } {
-    const el = this.shadowRoot?.querySelector('.controls');
-    if (el) {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        return {
-          leftPx: Math.ceil(rect.right),
-          topPx: Math.ceil(rect.bottom),
-        };
-      }
+    if (this.cachedControlsBounds) {
+      return this.cachedControlsBounds;
     }
-    return { leftPx: 280, topPx: this.overrideTime ? 410 : 330 };
+    this.refreshLayoutMetrics();
+    return this.cachedControlsBounds ?? { leftPx: 280, topPx: this.overrideTime ? 410 : 330 };
   }
 
   private frameCameraForMoon(
@@ -836,13 +927,53 @@ export class MoonMap extends LitElement {
       return { buildings: [], streets: [] };
     }
 
+    const obsLat = this.locationLat;
+    const obsLng = this.locationLng;
+    const metersPerDegLng = getMetersPerDegLng(obsLat);
+
+    // Pre-filter tiles spatially before copying/structured-cloning to the visibility worker:
+    // keeps 100% of buildings within 1020m (findClosestBuilding max=1000m, visibility max=800m)
+    // and 100% of streets within 170m (searchRadius=150m + 10m pad), discarding distant tiles immediately.
+    const bLatMin = obsLat - 1020 / METERS_PER_DEGREE_LAT;
+    const bLatMax = obsLat + 1020 / METERS_PER_DEGREE_LAT;
+    const bLngMin = obsLng - 1020 / metersPerDegLng;
+    const bLngMax = obsLng + 1020 / metersPerDegLng;
+
+    const sLatMin = obsLat - 170 / METERS_PER_DEGREE_LAT;
+    const sLatMax = obsLat + 170 / METERS_PER_DEGREE_LAT;
+    const sLngMin = obsLng - 170 / metersPerDegLng;
+    const sLngMax = obsLng + 170 / metersPerDegLng;
+
+    const ringIntersectsBox = (
+      ring: [number, number][],
+      minLng: number,
+      maxLng: number,
+      minLat: number,
+      maxLat: number
+    ): boolean => {
+      let rMinLng = Infinity;
+      let rMaxLng = -Infinity;
+      let rMinLat = Infinity;
+      let rMaxLat = -Infinity;
+      for (let i = 0; i < ring.length; i++) {
+        const lng = ring[i][0];
+        const lat = ring[i][1];
+        if (lng < rMinLng) rMinLng = lng;
+        if (lng > rMaxLng) rMaxLng = lng;
+        if (lat < rMinLat) rMinLat = lat;
+        if (lat > rMaxLat) rMaxLat = lat;
+      }
+      return rMaxLng >= minLng && rMinLng <= maxLng && rMaxLat >= minLat && rMinLat <= maxLat;
+    };
+
     const buildingFeatures = this.map.querySourceFeatures('openmaptiles', {
       sourceLayer: 'building',
       filter: ['!', ['has', 'hide_3d']],
     });
 
     const buildings: BuildingPrismLngLat[] = [];
-    for (const f of buildingFeatures) {
+    for (let fi = 0; fi < buildingFeatures.length; fi++) {
+      const f = buildingFeatures[fi];
       const geom = f.geometry;
       if (!geom) continue;
       const props = f.properties ?? {};
@@ -852,21 +983,30 @@ export class MoonMap extends LitElement {
 
       if (geom.type === 'Polygon') {
         const coords = geom.coordinates as [number, number][][];
-        if (coords.length > 0 && coords[0].length >= 3) {
+        if (
+          coords.length > 0 &&
+          coords[0].length >= 3 &&
+          ringIntersectsBox(coords[0], bLngMin, bLngMax, bLatMin, bLatMax)
+        ) {
           buildings.push({
             outerRing: coords[0],
-            holes: coords.slice(1),
+            holes: coords.length > 1 ? coords.slice(1) : undefined,
             minHeight,
             height,
           });
         }
       } else if (geom.type === 'MultiPolygon') {
         const polys = geom.coordinates as [number, number][][][];
-        for (const poly of polys) {
-          if (poly.length > 0 && poly[0].length >= 3) {
+        for (let pi = 0; pi < polys.length; pi++) {
+          const poly = polys[pi];
+          if (
+            poly.length > 0 &&
+            poly[0].length >= 3 &&
+            ringIntersectsBox(poly[0], bLngMin, bLngMax, bLatMin, bLatMax)
+          ) {
             buildings.push({
               outerRing: poly[0],
-              holes: poly.slice(1),
+              holes: poly.length > 1 ? poly.slice(1) : undefined,
               minHeight,
               height,
             });
@@ -880,7 +1020,8 @@ export class MoonMap extends LitElement {
     });
 
     const streets: StreetCorridorLngLat[] = [];
-    for (const f of streetFeatures) {
+    for (let fi = 0; fi < streetFeatures.length; fi++) {
+      const f = streetFeatures[fi];
       const geom = f.geometry;
       if (!geom) continue;
       const props = f.properties ?? {};
@@ -889,27 +1030,53 @@ export class MoonMap extends LitElement {
       if (halfWidth === null) continue;
 
       if (geom.type === 'LineString') {
-        streets.push({
-          lines: [geom.coordinates as [number, number][]],
-          halfWidthMeters: halfWidth,
-        });
+        const line = geom.coordinates as [number, number][];
+        if (line.length >= 2 && ringIntersectsBox(line, sLngMin, sLngMax, sLatMin, sLatMax)) {
+          streets.push({
+            lines: [line],
+            halfWidthMeters: halfWidth,
+          });
+        }
       } else if (geom.type === 'MultiLineString') {
-        streets.push({
-          lines: geom.coordinates as [number, number][][],
-          halfWidthMeters: halfWidth,
-        });
+        const rawLines = geom.coordinates as [number, number][][];
+        const nearLines: [number, number][][] = [];
+        for (let li = 0; li < rawLines.length; li++) {
+          const line = rawLines[li];
+          if (line.length >= 2 && ringIntersectsBox(line, sLngMin, sLngMax, sLatMin, sLatMax)) {
+            nearLines.push(line);
+          }
+        }
+        if (nearLines.length > 0) {
+          streets.push({
+            lines: nearLines,
+            halfWidthMeters: halfWidth,
+          });
+        }
       } else if (geom.type === 'Polygon') {
-        streets.push({
-          lines: [],
-          polygons: [geom.coordinates as [number, number][][]],
-          halfWidthMeters: halfWidth,
-        });
+        const poly = geom.coordinates as [number, number][][];
+        if (poly.length > 0 && poly[0].length >= 3 && ringIntersectsBox(poly[0], sLngMin, sLngMax, sLatMin, sLatMax)) {
+          streets.push({
+            lines: [],
+            polygons: [poly],
+            halfWidthMeters: halfWidth,
+          });
+        }
       } else if (geom.type === 'MultiPolygon') {
-        streets.push({
-          lines: [],
-          polygons: geom.coordinates as [number, number][][][],
-          halfWidthMeters: halfWidth,
-        });
+        const rawPolys = geom.coordinates as [number, number][][][];
+        const nearPolys: [number, number][][][] = [];
+        for (let pi = 0; pi < rawPolys.length; pi++) {
+          const poly = rawPolys[pi];
+          if (poly.length > 0 && poly[0].length >= 3 && ringIntersectsBox(poly[0], sLngMin, sLngMax, sLatMin, sLatMax)) {
+            nearPolys.push(poly);
+          }
+        }
+        if (nearPolys.length > 0) {
+          streets.push({
+            lines: [],
+            polygons: nearPolys,
+            halfWidthMeters: halfWidth,
+          });
+        }
       }
     }
 
@@ -979,6 +1146,7 @@ export class MoonMap extends LitElement {
         moonAzimuthDeg: azimuthDeg,
         buildings,
         streets,
+        obstaclesSignature: localSig,
       };
       this.visibilityWorker.postMessage(request);
     } else {
@@ -1159,21 +1327,23 @@ export class MoonMap extends LitElement {
       this.cachedLightingEffect = new LightingEffect({ sunLight, ambientLight });
     }
 
+    const lineKey = `${this.locationLng.toFixed(6)}:${this.locationLat.toFixed(6)}:${groundElevation.toFixed(2)}:${targetLng.toFixed(6)}:${targetLat.toFixed(6)}:${targetZ.toFixed(2)}`;
+    if (lineKey !== this.cachedLineKey) {
+      this.cachedLineKey = lineKey;
+      this.cachedLineData = [
+        {
+          sourcePosition: [this.locationLng, this.locationLat, groundElevation],
+          targetPosition: [targetLng, targetLat, targetZ],
+        },
+      ];
+    }
+
     const lineLayer = new LineLayer({
       id: 'moon-line',
-      data: [
-        {
-          sourcePosition: [this.locationLng, this.locationLat, groundElevation] as [
-            number,
-            number,
-            number,
-          ],
-          targetPosition: [targetLng, targetLat, targetZ] as [number, number, number],
-        },
-      ],
+      data: this.cachedLineData,
       getSourcePosition: getLineSource,
       getTargetPosition: getLineTarget,
-      getColor: this.isObstructed ? [249, 115, 22, 220] : [253, 224, 71, 200],
+      getColor: this.isObstructed ? LINE_COLOR_OBSTRUCTED : LINE_COLOR_CLEAR,
       getWidth: 4,
       widthUnits: 'pixels',
     });
@@ -1182,17 +1352,18 @@ export class MoonMap extends LitElement {
 
     // Subtle soft atmospheric halo behind above-horizon moon so even thin crescents stand out clearly
     if (isAboveHorizon) {
+      const haloKey = `${targetLng.toFixed(6)}:${targetLat.toFixed(6)}:${targetZ.toFixed(2)}`;
+      if (haloKey !== this.cachedHaloKey) {
+        this.cachedHaloKey = haloKey;
+        this.cachedHaloData = [{ position: [targetLng, targetLat, targetZ] }];
+      }
       layers.push(
         new ScatterplotLayer({
           id: 'moon-halo',
-          data: [
-            {
-              position: [targetLng, targetLat, targetZ] as [number, number, number],
-            },
-          ],
+          data: this.cachedHaloData,
           getPosition: getPointPosition,
-          getFillColor: [210, 228, 255, 28],
-          getLineColor: [226, 238, 255, 90],
+          getFillColor: HALO_FILL_COLOR,
+          getLineColor: HALO_LINE_COLOR,
           getLineWidth: 1.5,
           lineWidthUnits: 'pixels',
           stroked: true,
@@ -1204,38 +1375,47 @@ export class MoonMap extends LitElement {
       );
     }
 
+    const m = appearance.moonTransformMatrix;
+    const sphereKey = `${targetLng.toFixed(6)}:${targetLat.toFixed(6)}:${targetZ.toFixed(2)}:${m[0].toFixed(3)},${m[1].toFixed(3)},${m[2].toFixed(3)},${m[4].toFixed(3)},${m[5].toFixed(3)},${m[6].toFixed(3)}`;
+    if (sphereKey !== this.cachedSphereKey) {
+      this.cachedSphereKey = sphereKey;
+      this.cachedSphereData = [
+        {
+          position: [targetLng, targetLat, targetZ],
+          transformMatrix: m,
+        },
+      ];
+    }
+
     const sphereLayer = new SimpleMeshLayer({
       id: 'moon-sphere',
-      data: [
-        {
-          position: [targetLng, targetLat, targetZ] as [number, number, number],
-          transformMatrix: appearance.moonTransformMatrix,
-        },
-      ],
+      data: this.cachedSphereData,
       mesh: this.moonMesh,
       texture: this.moonTextureImage ?? this.fallbackMoonTexture ?? MOON_TEXTURE_URL,
       sizeScale: renderMoonRadius,
       getPosition: getPointPosition,
       getTransformMatrix: getMoonTransformMatrix,
-      getColor: [255, 255, 255],
+      getColor: MOON_TINT_COLOR,
       material: MOON_MATERIAL,
       parameters: isAboveHorizon ? MOON_ABOVE_HORIZON_PARAMETERS : MOON_BELOW_HORIZON_PARAMETERS,
     });
 
+    const originKey = `${this.locationLng.toFixed(6)}:${this.locationLat.toFixed(6)}:${groundElevation.toFixed(2)}`;
+    if (originKey !== this.cachedOriginKey) {
+      this.cachedOriginKey = originKey;
+      this.cachedOriginData = [
+        {
+          position: [this.locationLng, this.locationLat, groundElevation + 1],
+        },
+      ];
+    }
+
     const originLayer = new ScatterplotLayer({
       id: 'origin-point',
-      data: [
-        {
-          position: [this.locationLng, this.locationLat, groundElevation + 1] as [
-            number,
-            number,
-            number,
-          ],
-        },
-      ],
+      data: this.cachedOriginData,
       getPosition: getPointPosition,
-      getFillColor: [56, 189, 248, 255],
-      getLineColor: [255, 255, 255, 235],
+      getFillColor: ORIGIN_FILL_COLOR,
+      getLineColor: ORIGIN_LINE_COLOR,
       getLineWidth: 2,
       lineWidthUnits: 'pixels',
       stroked: true,
@@ -1248,27 +1428,32 @@ export class MoonMap extends LitElement {
     layers.push(sphereLayer, originLayer);
 
     if (this.isObstructed && this.firstHitDistanceMeters !== null && altitudeDeg > 0) {
-      const altRad = (altitudeDeg * Math.PI) / 180;
-      const rayDist = this.firstHitDistanceMeters / Math.cos(altRad);
-      const [hitDx, hitDy, hitDz] = azimuthAltitudeToEnu(azimuthDeg, altitudeDeg, rayDist);
-      const [hitLng, hitLat] = localMetersToLngLat(
-        hitDx,
-        hitDy,
-        this.locationLng,
-        this.locationLat,
-        metersPerDegLng
-      );
+      const hitKey = `${originKey}:${altitudeDeg.toFixed(3)}:${azimuthDeg.toFixed(3)}:${this.firstHitDistanceMeters.toFixed(2)}`;
+      if (hitKey !== this.cachedHitKey) {
+        this.cachedHitKey = hitKey;
+        const altRad = (altitudeDeg * Math.PI) / 180;
+        const rayDist = this.firstHitDistanceMeters / Math.cos(altRad);
+        const [hitDx, hitDy, hitDz] = azimuthAltitudeToEnu(azimuthDeg, altitudeDeg, rayDist);
+        const [hitLng, hitLat] = localMetersToLngLat(
+          hitDx,
+          hitDy,
+          this.locationLng,
+          this.locationLat,
+          metersPerDegLng
+        );
+        this.cachedHitData = [
+          {
+            position: [hitLng, hitLat, groundElevation + hitDz],
+          },
+        ];
+      }
       layers.push(
         new ScatterplotLayer({
           id: 'building-hit-point',
-          data: [
-            {
-              position: [hitLng, hitLat, groundElevation + hitDz] as [number, number, number],
-            },
-          ],
+          data: this.cachedHitData,
           getPosition: getPointPosition,
-          getFillColor: [239, 68, 68, 255],
-          getLineColor: [255, 255, 255, 220],
+          getFillColor: HIT_FILL_COLOR,
+          getLineColor: HIT_LINE_COLOR,
           getLineWidth: 2,
           lineWidthUnits: 'pixels',
           stroked: true,

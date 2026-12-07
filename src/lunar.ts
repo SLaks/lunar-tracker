@@ -620,69 +620,65 @@ export function computeMoonFramingCamera(params: {
     const scale = computeScaleForZoom(baseZoom);
     const defaultPitch = 65;
 
-    const solveOriginCenter = (bearing: number, pitch: number, zoom: number): Vec3 => {
+    const solveOriginCenter = (
+      bearing: number,
+      pitch: number,
+      zoom: number
+    ): { centerEnu: Vec3; cameraPosEnu: Vec3 } => {
       const bRad = bearing * DEG_TO_RAD;
-      const forwardH: Vec3 = [Math.sin(bRad), Math.cos(bRad), 0];
-      const rightH: Vec3 = [Math.cos(bRad), -Math.sin(bRad), 0];
-      const { focalLengthPx, cameraToCenterMeters } = computeCameraGeometryEnu({
-        centerEnu: [0, 0, 0],
-        bearingDeg: bearing,
-        pitchDeg: pitch,
-        zoom,
-        lat: observerLat,
-        viewportHeight: safeHeight,
-        fovDeg,
-      });
-      const targetNdcY = 1 - (region.centerY / safeHeight) * 2;
+      const pRad = pitch * DEG_TO_RAD;
+      const sinB = Math.sin(bRad);
+      const cosB = Math.cos(bRad);
+      const sinP = Math.sin(pRad);
+      const cosP = Math.cos(pRad);
+      const lookX = sinB * sinP;
+      const lookY = cosB * sinP;
+      const lookZ = -cosP;
+
+      const focalLengthPx = (safeHeight * 0.5) / Math.tan((fovDeg * 0.5) * DEG_TO_RAD);
+      const cameraToCenterMeters = focalLengthPx * getMetersPerPixel(observerLat, zoom);
+      const halfW = safeWidth * 0.5;
+      const halfH = safeHeight * 0.5;
+      const invHalfH = 2 / safeHeight;
+      const targetNdcY = 1 - region.centerY * invHalfH;
+
       let fwd = 0;
-      let right = 0;
       let lo = -cameraToCenterMeters * 0.45;
       let hi = cameraToCenterMeters * 0.45;
       for (let i = 0; i < 14; i++) {
         const mid = (lo + hi) * 0.5;
-        const proj = projectEnuPointToViewport({
-          pointEnu: [0, 0, 0],
-          centerEnu: [forwardH[0] * mid, forwardH[1] * mid, 0],
-          bearingDeg: bearing,
-          pitchDeg: pitch,
-          zoom,
-          lat: observerLat,
-          viewportWidth: safeWidth,
-          viewportHeight: safeHeight,
-          fovDeg,
-        });
-        if (!proj.inFront) {
+        const depth = cameraToCenterMeters - mid * sinP;
+        if (depth <= 1e-3) {
           hi = mid;
           continue;
         }
+        const yProj = -mid * cosP;
+        const screenY = halfH - (yProj / depth) * focalLengthPx;
+        const ndcY = 1 - screenY * invHalfH;
         fwd = mid;
-        if (proj.ndcY > targetNdcY) lo = mid;
+        if (ndcY > targetNdcY) lo = mid;
         else hi = mid;
       }
-      for (let iter = 0; iter < 4; iter++) {
-        const proj = projectEnuPointToViewport({
-          pointEnu: [0, 0, 0],
-          centerEnu: [forwardH[0] * fwd + rightH[0] * right, forwardH[1] * fwd + rightH[1] * right, 0],
-          bearingDeg: bearing,
-          pitchDeg: pitch,
-          zoom,
-          lat: observerLat,
-          viewportWidth: safeWidth,
-          viewportHeight: safeHeight,
-          fovDeg,
-        });
-        if (!proj.inFront) break;
-        const errX = proj.screenX - region.centerX;
-        if (Math.abs(errX) < 0.5) break;
-        right += (errX / focalLengthPx) * cameraToCenterMeters;
-      }
-      return [forwardH[0] * fwd + rightH[0] * right, forwardH[1] * fwd + rightH[1] * right, 0];
+
+      const depthO = cameraToCenterMeters - fwd * sinP;
+      const right = depthO > 1e-3 ? -((region.centerX - halfW) / focalLengthPx) * depthO : 0;
+
+      const cx = sinB * fwd + cosB * right;
+      const cy = cosB * fwd - sinB * right;
+      return {
+        centerEnu: [cx, cy, 0],
+        cameraPosEnu: [
+          cx - lookX * cameraToCenterMeters,
+          cy - lookY * cameraToCenterMeters,
+          -lookZ * cameraToCenterMeters,
+        ],
+      };
     };
 
     let bestBearing = baseBearing;
     let bestPitch = defaultPitch;
     let bestZoom = baseZoom;
-    let bestCenterEnu = solveOriginCenter(baseBearing, defaultPitch, baseZoom);
+    let bestCenterEnu = solveOriginCenter(baseBearing, defaultPitch, baseZoom).centerEnu;
 
     if (isCameraOccluded) {
       const bearingOffsets = [0, 20, -20, 45, -45, 75, -75, 110, -110, 145, -145, 180];
@@ -694,16 +690,7 @@ export function computeMoonFramingCamera(params: {
         for (const pitch of pitchCandidates) {
           for (const deltaB of bearingOffsets) {
             const candBearing = (((baseBearing + deltaB) % 360) + 360) % 360;
-            const centerEnu = solveOriginCenter(candBearing, pitch, zoom);
-            const { cameraPosEnu } = computeCameraGeometryEnu({
-              centerEnu,
-              bearingDeg: candBearing,
-              pitchDeg: pitch,
-              zoom,
-              lat: observerLat,
-              viewportHeight: safeHeight,
-              fovDeg,
-            });
+            const { centerEnu, cameraPosEnu } = solveOriginCenter(candBearing, pitch, zoom);
             if (!isCameraOccluded(cameraPosEnu)) {
               const score =
                 Math.abs(deltaB) +
@@ -738,8 +725,15 @@ export function computeMoonFramingCamera(params: {
   // Smoothly pitch from 78° for low-horizon moons down to 60° for near-zenith moons (always oblique 3D)
   const basePitch = clamp(78 - (altitudeDeg / 90) * 18, 60, 78);
 
+  const halfW = safeWidth * 0.5;
+  const halfH = safeHeight * 0.5;
+  const invHalfH = 2 / safeHeight;
+  const focalLengthPx = halfH / Math.tan((fovDeg * 0.5) * DEG_TO_RAD);
   const targetScreenX = region.centerX;
-  const targetAvgNdcY = 1 - (region.centerY / safeHeight) * 2;
+  const targetAvgNdcY = 1 - region.centerY * invHalfH;
+
+  // Precompute unit moon direction once across all candidate evaluations
+  const [moonUnitE, moonUnitN, moonUnitU] = azimuthAltitudeToEnu(azimuthDeg, altitudeDeg, 1);
 
   const overlapsHud = (x: number, y: number, radiusPx: number): boolean => {
     if (!region.hudAvoidanceActive) return false;
@@ -776,152 +770,93 @@ export function computeMoonFramingCamera(params: {
       controlsSafeLeftPx,
       controlsSafeTopPx,
     });
-    const moonEnu = azimuthAltitudeToEnu(azimuthDeg, altitudeDeg, visualDistanceMeters);
+
+    const mx = moonUnitE * visualDistanceMeters;
+    const my = moonUnitN * visualDistanceMeters;
+    const mz = moonUnitU * visualDistanceMeters;
 
     const bRad = bearing * DEG_TO_RAD;
-    const forwardHorizontal: Vec3 = [Math.sin(bRad), Math.cos(bRad), 0];
-    const rightHorizontal: Vec3 = [Math.cos(bRad), -Math.sin(bRad), 0];
+    const pRad = safePitch * DEG_TO_RAD;
+    const sinB = Math.sin(bRad);
+    const cosB = Math.cos(bRad);
+    const sinP = Math.sin(pRad);
+    const cosP = Math.cos(pRad);
 
-    const { focalLengthPx, cameraToCenterMeters } = computeCameraGeometryEnu({
-      centerEnu: [0, 0, 0],
-      bearingDeg: bearing,
-      pitchDeg: safePitch,
-      zoom,
-      lat: observerLat,
-      viewportHeight: safeHeight,
-      fovDeg,
-    });
+    const lookX = sinB * sinP;
+    const lookY = cosB * sinP;
+    const lookZ = -cosP;
+    const upX = sinB * cosP;
+    const upY = cosB * cosP;
+    const upZ = sinP;
 
+    const cameraToCenterMeters = focalLengthPx * getMetersPerPixel(observerLat, zoom);
+
+    // Precompute constant moon projections onto camera basis (exact algebraic identity)
+    const mLook = mx * lookX + my * lookY + mz * lookZ;
+    const mRight = mx * cosB - my * sinB;
+    const mUp = mx * upX + my * upY + mz * upZ;
+
+    // 1. Binary search forwardShift so vertical midpoint of (origin, moon) hits targetAvgNdcY
+    // (depth and yProj are strictly independent of rightShift)
+    let lo = -cameraToCenterMeters * 0.55;
+    let hi = cameraToCenterMeters * 0.72;
     let forwardShift = 0;
-    let rightShift = 0;
 
-    // Alternating passes center both vertical (forwardShift) and horizontal (rightShift) midpoints
-    // inside the safe region even when bearing differs from moon azimuth or on portrait viewports.
-    for (let pass = 0; pass < 2; pass++) {
-      let lo = -cameraToCenterMeters * 0.55;
-      let hi = cameraToCenterMeters * 0.72;
-      let bestMid = forwardShift;
-
-      for (let i = 0; i < 16; i++) {
-        const mid = (lo + hi) * 0.5;
-        const centerEnu: Vec3 = [
-          forwardHorizontal[0] * mid + rightHorizontal[0] * rightShift,
-          forwardHorizontal[1] * mid + rightHorizontal[1] * rightShift,
-          0,
-        ];
-        const originProj = projectEnuPointToViewport({
-          pointEnu: [0, 0, 0],
-          centerEnu,
-          bearingDeg: bearing,
-          pitchDeg: safePitch,
-          zoom,
-          lat: observerLat,
-          viewportWidth: safeWidth,
-          viewportHeight: safeHeight,
-          fovDeg,
-        });
-        const moonProj = projectEnuPointToViewport({
-          pointEnu: moonEnu,
-          centerEnu,
-          bearingDeg: bearing,
-          pitchDeg: safePitch,
-          zoom,
-          lat: observerLat,
-          viewportWidth: safeWidth,
-          viewportHeight: safeHeight,
-          fovDeg,
-        });
-
-        if (!originProj.inFront || !moonProj.inFront) {
-          hi = mid;
-          continue;
-        }
-
-        const avgNdcY = (originProj.ndcY + moonProj.ndcY) * 0.5;
-        bestMid = mid;
-        if (avgNdcY > targetAvgNdcY) {
-          lo = mid;
-        } else {
-          hi = mid;
-        }
+    for (let i = 0; i < 16; i++) {
+      const mid = (lo + hi) * 0.5;
+      const depthO = cameraToCenterMeters - mid * sinP;
+      const depthM = mLook + depthO;
+      if (depthO <= 1e-3 || depthM <= 1e-3) {
+        hi = mid;
+        continue;
       }
-      forwardShift = bestMid;
-
-      for (let iter = 0; iter < 5; iter++) {
-        const centerEnu: Vec3 = [
-          forwardHorizontal[0] * forwardShift + rightHorizontal[0] * rightShift,
-          forwardHorizontal[1] * forwardShift + rightHorizontal[1] * rightShift,
-          0,
-        ];
-        const originProj = projectEnuPointToViewport({
-          pointEnu: [0, 0, 0],
-          centerEnu,
-          bearingDeg: bearing,
-          pitchDeg: safePitch,
-          zoom,
-          lat: observerLat,
-          viewportWidth: safeWidth,
-          viewportHeight: safeHeight,
-          fovDeg,
-        });
-        const moonProj = projectEnuPointToViewport({
-          pointEnu: moonEnu,
-          centerEnu,
-          bearingDeg: bearing,
-          pitchDeg: safePitch,
-          zoom,
-          lat: observerLat,
-          viewportWidth: safeWidth,
-          viewportHeight: safeHeight,
-          fovDeg,
-        });
-        if (!originProj.inFront || !moonProj.inFront) break;
-        const avgScreenX = (originProj.screenX + moonProj.screenX) * 0.5;
-        const errX = avgScreenX - targetScreenX;
-        if (Math.abs(errX) < 0.5) break;
-        rightShift += (errX / focalLengthPx) * cameraToCenterMeters;
+      const yO = -mid * cosP;
+      const yM = mUp - mid * cosP;
+      const screenYO = halfH - (yO / depthO) * focalLengthPx;
+      const screenYM = halfH - (yM / depthM) * focalLengthPx;
+      const avgNdcY = 1 - (screenYO + screenYM) * 0.5 * invHalfH;
+      forwardShift = mid;
+      if (avgNdcY > targetAvgNdcY) {
+        lo = mid;
+      } else {
+        hi = mid;
       }
     }
 
-    const centerEnu: Vec3 = [
-      forwardHorizontal[0] * forwardShift + rightHorizontal[0] * rightShift,
-      forwardHorizontal[1] * forwardShift + rightHorizontal[1] * rightShift,
-      0,
+    // 2. Closed-form exact horizontal centering for rightShift (exact to machine precision)
+    const depthO = cameraToCenterMeters - forwardShift * sinP;
+    const depthM = mLook + depthO;
+    const originInFront = depthO > 1e-3;
+    const moonInFront = depthM > 1e-3;
+
+    let rightShift = 0;
+    if (originInFront && moonInFront) {
+      const invDepthO = 1 / depthO;
+      const invDepthM = 1 / depthM;
+      rightShift =
+        (mRight * invDepthM - (2 * (targetScreenX - halfW)) / focalLengthPx) /
+        (invDepthO + invDepthM);
+    }
+
+    const cx = sinB * forwardShift + cosB * rightShift;
+    const cy = cosB * forwardShift - sinB * rightShift;
+    const cameraPosEnu: Vec3 = [
+      cx - lookX * cameraToCenterMeters,
+      cy - lookY * cameraToCenterMeters,
+      -lookZ * cameraToCenterMeters,
     ];
-    const { cameraPosEnu } = computeCameraGeometryEnu({
-      centerEnu,
-      bearingDeg: bearing,
-      pitchDeg: safePitch,
-      zoom,
-      lat: observerLat,
-      viewportHeight: safeHeight,
-      fovDeg,
-    });
-    const originProj = projectEnuPointToViewport({
-      pointEnu: [0, 0, 0],
-      centerEnu,
-      bearingDeg: bearing,
-      pitchDeg: safePitch,
-      zoom,
-      lat: observerLat,
-      viewportWidth: safeWidth,
-      viewportHeight: safeHeight,
-      fovDeg,
-    });
-    const moonProj = projectEnuPointToViewport({
-      pointEnu: moonEnu,
-      centerEnu,
-      bearingDeg: bearing,
-      pitchDeg: safePitch,
-      zoom,
-      lat: observerLat,
-      viewportWidth: safeWidth,
-      viewportHeight: safeHeight,
-      fovDeg,
-    });
+
+    const originScreenX = originInFront ? halfW + (-rightShift / depthO) * focalLengthPx : NaN;
+    const originScreenY = originInFront
+      ? halfH - ((-forwardShift * cosP) / depthO) * focalLengthPx
+      : NaN;
+    const moonScreenX = moonInFront ? halfW + ((mRight - rightShift) / depthM) * focalLengthPx : NaN;
+    const moonScreenY = moonInFront
+      ? halfH - ((mUp - forwardShift * cosP) / depthM) * focalLengthPx
+      : NaN;
 
     const moonRadiusMeters = computeClearMoonRadiusMeters({
-      depthMeters: moonProj.depthMeters,
+      depthMeters: depthM,
       viewportWidth: safeWidth,
       viewportHeight: safeHeight,
       fovDeg,
@@ -929,33 +864,31 @@ export function computeMoonFramingCamera(params: {
       controlsSafeLeftPx,
       controlsSafeTopPx,
     });
-    const moonRadiusPx = moonProj.inFront
-      ? (moonRadiusMeters / moonProj.depthMeters) * focalLengthPx
-      : 0;
+    const moonRadiusPx = moonInFront ? (moonRadiusMeters / depthM) * focalLengthPx : 0;
 
     const originInsideViewport =
-      originProj.inFront &&
-      originProj.screenX >= 16 &&
-      originProj.screenX <= safeWidth - 16 &&
-      originProj.screenY >= 16 &&
-      originProj.screenY <= safeHeight - 16;
+      originInFront &&
+      originScreenX >= 16 &&
+      originScreenX <= safeWidth - 16 &&
+      originScreenY >= 16 &&
+      originScreenY <= safeHeight - 16;
 
     const moonInsideViewport =
-      moonProj.inFront &&
-      moonProj.screenX - moonRadiusPx >= 10 &&
-      moonProj.screenX + moonRadiusPx <= safeWidth - 10 &&
-      moonProj.screenY - moonRadiusPx >= 10 &&
-      moonProj.screenY + moonRadiusPx <= safeHeight - 10;
+      moonInFront &&
+      moonScreenX - moonRadiusPx >= 10 &&
+      moonScreenX + moonRadiusPx <= safeWidth - 10 &&
+      moonScreenY - moonRadiusPx >= 10 &&
+      moonScreenY + moonRadiusPx <= safeHeight - 10;
 
     const insideViewport = originInsideViewport && moonInsideViewport;
     const insideSafeRegion =
       insideViewport &&
-      !overlapsHud(originProj.screenX, originProj.screenY, 10) &&
-      !overlapsHud(moonProj.screenX, moonProj.screenY, moonRadiusPx);
+      !overlapsHud(originScreenX, originScreenY, 10) &&
+      !overlapsHud(moonScreenX, moonScreenY, moonRadiusPx);
 
     const separationPx =
-      originProj.inFront && moonProj.inFront
-        ? Math.hypot(moonProj.screenX - originProj.screenX, moonProj.screenY - originProj.screenY)
+      originInFront && moonInFront
+        ? Math.hypot(moonScreenX - originScreenX, moonScreenY - originScreenY)
         : 0;
     const separatedFromOrigin = separationPx >= moonRadiusPx + 14;
 
@@ -965,12 +898,12 @@ export function computeMoonFramingCamera(params: {
       Math.abs(deltaBearing) * 1.0 +
       Math.abs(safePitch - basePitch) * 1.4 +
       Math.abs(zoom - baseZoom) * 35 +
-      (moonProj.inFront && originProj.inFront && moonProj.screenY >= originProj.screenY ? 25 : 0);
+      (moonInFront && originInFront && moonScreenY >= originScreenY ? 25 : 0);
 
     return {
       framing: {
-        centerLng: observerLng + centerEnu[0] / metersPerDegLng,
-        centerLat: observerLat + centerEnu[1] / METERS_PER_DEGREE_LAT,
+        centerLng: observerLng + cx / metersPerDegLng,
+        centerLat: observerLat + cy / METERS_PER_DEGREE_LAT,
         zoom,
         pitch: safePitch,
         bearing,
