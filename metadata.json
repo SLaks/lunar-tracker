@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "Lunar Tracker",
+  "description": "3D lunar sightline, building-obstruction, and phase visualizer built as a reusable Lit element and lazily-loaded Home Assistant card.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

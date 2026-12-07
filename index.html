@@ -3,11 +3,40 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>My Google AI Studio App</title>
+    <title>Lunar Tracker — 3D Moon Sightline &amp; Home Assistant Card</title>
+    <meta
+      name="description"
+      content="3D lunar sightline, building-obstruction, and phase visualizer built as a reusable Lit element and lazily-loaded Home Assistant card."
+    />
+    <meta property="og:title" content="Lunar Tracker" />
+    <meta
+      property="og:description"
+      content="3D lunar sightline, building-obstruction, and phase visualizer built as a reusable Lit element and lazily-loaded Home Assistant card."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #07090e;
+        color: #f1f5f9;
+        font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        scroll-behavior: smooth;
+      }
+      * {
+        box-sizing: border-box;
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
-
