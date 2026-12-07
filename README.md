@@ -216,3 +216,9 @@ npm run build      # Build the showcase web app into dist/
 npm run build:ha   # Build the lazily-loaded Home Assistant card into dist-ha/
 npm run build:all  # Build both bundles
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
