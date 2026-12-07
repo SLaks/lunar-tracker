@@ -93,7 +93,7 @@ Lunar Tracker is a 3D lunar sightline, phase, and urban building-obstruction vis
 1. Open **HACS** in Home Assistant → **Frontend** → menu (`⋮`) → **Custom repositories**.
 2. Add this repository URL with category **Dashboard** (Lovelace plugin).
 3. Search for **Lunar Tracker Card** and click **Download**.
-4. HACS downloads and extracts `lunar-tracker-card.zip` (configured via `hacs.json` with `zip_release: true`), keeping the tiny `lunar-tracker-card.js` shell alongside its lazily-loaded `chunks/` and `assets/` worker files.
+4. HACS downloads `lunar-tracker-card.js` along with its sibling lazily-loaded 3D engine chunks and Web Worker directly from the GitHub Release assets into `www/community/`, and automatically registers `lunar-tracker-card.js` as a dashboard resource.
 
 ### Building & Installing Manually
 
@@ -103,13 +103,13 @@ Build the separate Home Assistant bundle with:
 npm run build:ha
 ```
 
-This writes a self-contained ES module directory to `dist-ha/`:
+This writes a flat, self-contained set of ES modules to `dist-ha/`:
 
-- `dist-ha/lunar-tracker-card.js` — Lightweight card shell, visual editor, and `window.customCards` registration (~0.75 kB entry + small Lit shell chunk).
-- `dist-ha/chunks/lunar-map-*.js` — Lazily-loaded 3D renderer chunk (MapLibre GL JS, deck.gl, luma.gl, `polyclip-ts`), fetched dynamically only when a card mounts.
-- `dist-ha/assets/visibility.worker-*.js` — Dedicated Web Worker for 3D raycasting and vector shadow subtraction.
+- `dist-ha/lunar-tracker-card.js` — Lightweight card shell, visual editor, and `window.customCards` registration.
+- `dist-ha/lunar-tracker-lunar-map-*.js` — Lazily-loaded 3D renderer chunk (MapLibre GL JS, deck.gl, luma.gl, `polyclip-ts`), fetched dynamically only when a card mounts.
+- `dist-ha/lunar-tracker-visibility.worker-*.js` — Dedicated Web Worker for 3D raycasting and vector shadow subtraction.
 
-Copy the entire `dist-ha/` directory to your Home Assistant `config/www/lunar-tracker/` folder (keeping `chunks/` and `assets/` alongside `lunar-tracker-card.js`), then register the Lovelace resource:
+Copy all files in `dist-ha/` into your Home Assistant `config/www/lunar-tracker/` folder, then register the Lovelace resource:
 
 - **URL**: `/local/lunar-tracker/lunar-tracker-card.js`
 - **Resource type**: `JavaScript Module`

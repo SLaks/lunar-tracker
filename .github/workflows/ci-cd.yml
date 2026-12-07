@@ -130,11 +130,15 @@ jobs:
       - name: Build Home Assistant bundle
         run: npm run build:ha
 
-      - name: Package HACS release archive
+      - name: Verify flat HACS release assets
         run: |
           test -f dist-ha/lunar-tracker-card.js
-          (cd dist-ha && zip -r ../lunar-tracker-card.zip .)
-          unzip -l lunar-tracker-card.zip
+          if find dist-ha -mindepth 1 -type d | grep -q .; then
+            echo "ERROR: dist-ha/ must only contain flat files for HACS release assets"
+            find dist-ha
+            exit 1
+          fi
+          ls -lh dist-ha/
 
       - name: Compute next version and generate changelog
         id: release
@@ -188,7 +192,7 @@ jobs:
           tag_name: ${{ steps.release.outputs.tag }}
           name: Lunar Tracker Card ${{ steps.release.outputs.tag }}
           body_path: release-notes.md
-          files: lunar-tracker-card.zip
+          files: dist-ha/*
 
   validate-hacs:
     name: Validate HACS

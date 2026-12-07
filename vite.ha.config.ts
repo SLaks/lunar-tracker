@@ -15,9 +15,17 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
+    rollupOptions: {
+      output: {
+        entryFileNames: 'lunar-tracker-[name]-[hash].js',
+        chunkFileNames: 'lunar-tracker-[name]-[hash].js',
+        assetFileNames: 'lunar-tracker-[name]-[hash][extname]',
+      },
+    },
   },
   build: {
     outDir: 'dist-ha',
+    assetsDir: '',
     emptyOutDir: true,
     sourcemap: false,
     cssCodeSplit: false,
@@ -27,8 +35,8 @@ export default defineConfig({
       output: {
         format: 'es',
         entryFileNames: 'lunar-tracker-card.js',
-        chunkFileNames: 'chunks/[name]-[hash].js',
-        assetFileNames: 'assets/[name]-[hash][extname]',
+        chunkFileNames: 'lunar-tracker-[name]-[hash].js',
+        assetFileNames: 'lunar-tracker-[name]-[hash][extname]',
       },
     },
   },
