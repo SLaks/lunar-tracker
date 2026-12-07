@@ -71,7 +71,7 @@ Lunar Tracker is a 3D lunar sightline, phase, and urban building-obstruction vis
 | `longitude` | `longitude` | `number` | `-122.08444` | Observer longitude in decimal degrees. |
 | `date` | — | `Date \| string \| number \| null` | `null` | Custom timestamp to simulate; `null` tracks live system time. |
 | `baseZoom` | `base-zoom` | `number` | `17.5` | Baseline MapLibre zoom level before framing adjustments. |
-| `autoRefreshIntervalMs` | `auto-refresh-interval-ms` | `number` | `1800000` | Live refresh interval in ms when `date` is `null` (`0` disables). |
+| `autoRefreshIntervalMs` | `auto-refresh-interval-ms` | `number` | `60000` | Live refresh cadence in ms when no `date` override is set (`0` disables; automatically slows to 5 min below horizon and pauses when hidden/off-screen). |
 | `controlsSafeLeftPx` | `controls-safe-left-px` | `number` | `0` | Optional left inset reserved for host overlays during framing. |
 | `controlsSafeTopPx` | `controls-safe-top-px` | `number` | `0` | Optional top inset reserved for host overlays during framing. |
 | `smoothPlayback` | `smooth-playback` | `boolean` | `false` | Enables jitter-free per-frame camera tracking and throttled worker updates during timelapse playback. |

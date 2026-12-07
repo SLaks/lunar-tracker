@@ -34,6 +34,14 @@ import type {
   VisibilityWorkerRequest,
   VisibilityWorkerResponse,
 } from './visibility.worker';
+import {
+  computeNextLiveRefreshDelayMs,
+  DEFAULT_LIVE_REFRESH_INTERVAL_MS,
+  hasTimeOverride,
+  shouldAutoReframeOnLiveTick,
+  shouldRecomputeVisibility,
+  shouldRefreshOnResume,
+} from './live-scheduler';
 
 export const DEFAULT_LATITUDE = 37.42182;
 export const DEFAULT_LONGITUDE = -122.08444;
@@ -272,7 +280,7 @@ export class LunarMap extends LitElement {
   @property({ type: Number }) longitude = DEFAULT_LONGITUDE;
   @property({ attribute: false }) date: Date | string | number | null = null;
   @property({ type: Number, attribute: 'auto-refresh-interval-ms' })
-  autoRefreshIntervalMs = 30 * 60 * 1000;
+  autoRefreshIntervalMs = DEFAULT_LIVE_REFRESH_INTERVAL_MS;
   @property({ type: Number, attribute: 'base-zoom' }) baseZoom = 17.5;
   @property({ type: Number, attribute: 'controls-safe-left-px' }) controlsSafeLeftPx = 0;
   @property({ type: Number, attribute: 'controls-safe-top-px' }) controlsSafeTopPx = 0;
@@ -289,7 +297,13 @@ export class LunarMap extends LitElement {
 
   private map?: maplibregl.Map;
   private deckOverlay?: MapboxOverlay;
-  private intervalId?: number;
+  private liveRefreshTimer?: number;
+  private lastLiveUpdateMs = 0;
+  private intersectionObserver?: IntersectionObserver;
+  private isElementVisible = true;
+  private lastAutoFramedMoon?: { altitudeDeg: number; azimuthDeg: number };
+  private lastVisibilityAngle?: { altitudeDeg: number; azimuthDeg: number };
+  private lastVisibilityObstaclesSig = '';
   private moonMesh = new SphereGeometry({ nlat: 40, nlong: 40, radius: 1 });
   private fallbackMoonTexture?: HTMLCanvasElement;
   private moonTextureImage?: HTMLImageElement;
@@ -369,6 +383,7 @@ export class LunarMap extends LitElement {
   firstUpdated(): void {
     this.refreshLayoutMetrics();
     this.initResizeObserver();
+    this.initVisibilityObservers();
     this.fallbackMoonTexture = createFallbackMoonTexture();
     this.preloadMoonTexture();
     this.initVisibilityWorker();
@@ -396,6 +411,8 @@ export class LunarMap extends LitElement {
       this.cachedElevationLocationKey = '';
       this.cachedObstacles = { buildings: [], streets: [] };
       this.lastVisibilityKey = '';
+      this.lastVisibilityAngle = undefined;
+      this.lastVisibilityObstaclesSig = '';
       this.lastClosestBuildingKey = '';
       this.lastAutoFramedBuildingsKey = '';
       this.updateMoonPosition(true, true);
@@ -427,9 +444,13 @@ export class LunarMap extends LitElement {
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
-    if (this.intervalId !== undefined) {
-      clearInterval(this.intervalId);
-      this.intervalId = undefined;
+    this.clearLiveRefreshTimer();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleDocumentVisibilityChange);
+    }
+    if (this.intersectionObserver) {
+      this.intersectionObserver.disconnect();
+      this.intersectionObserver = undefined;
     }
     if (this.visibilityTimer !== undefined) {
       clearTimeout(this.visibilityTimer);
@@ -457,17 +478,148 @@ export class LunarMap extends LitElement {
     }
   }
 
-  private configureAutoRefresh(): void {
-    if (this.intervalId !== undefined) {
-      clearInterval(this.intervalId);
-      this.intervalId = undefined;
+  private isLiveTrackingActive(): boolean {
+    return !hasTimeOverride(this.date) && this.autoRefreshIntervalMs > 0;
+  }
+
+  private isDocumentAndViewportVisible(): boolean {
+    const docVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+    return docVisible && this.isElementVisible;
+  }
+
+  private clearLiveRefreshTimer(): void {
+    if (this.liveRefreshTimer !== undefined) {
+      clearTimeout(this.liveRefreshTimer);
+      this.liveRefreshTimer = undefined;
     }
-    if (this.date === null && this.autoRefreshIntervalMs > 0) {
-      this.intervalId = window.setInterval(
-        () => this.updateMoonPosition(true, false),
-        this.autoRefreshIntervalMs
+  }
+
+  private initVisibilityObservers(): void {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleDocumentVisibilityChange);
+    }
+    if (typeof IntersectionObserver !== 'undefined') {
+      this.intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[entries.length - 1];
+          const visible = entry ? entry.isIntersecting : true;
+          if (visible !== this.isElementVisible) {
+            this.isElementVisible = visible;
+            this.handleVisibilityResumeOrPause();
+          }
+        },
+        { threshold: 0 }
+      );
+      this.intersectionObserver.observe(this);
+    }
+  }
+
+  private handleDocumentVisibilityChange = (): void => {
+    this.handleVisibilityResumeOrPause();
+  };
+
+  private handleVisibilityResumeOrPause(): void {
+    if (!this.isLiveTrackingActive()) {
+      this.clearLiveRefreshTimer();
+      return;
+    }
+
+    if (!this.isDocumentAndViewportVisible()) {
+      this.clearLiveRefreshTimer();
+      return;
+    }
+
+    const nowMs = Date.now();
+    if (
+      shouldRefreshOnResume({
+        lastUpdateMs: this.lastLiveUpdateMs,
+        nowMs,
+        baseIntervalMs: this.autoRefreshIntervalMs,
+        altitudeDeg: this.cachedAstroState?.altitudeDeg,
+      })
+    ) {
+      this.runLiveTick();
+    } else {
+      this.configureAutoRefresh();
+    }
+  }
+
+  private configureAutoRefresh(): void {
+    this.clearLiveRefreshTimer();
+    if (!this.isLiveTrackingActive() || !this.isDocumentAndViewportVisible()) {
+      return;
+    }
+
+    const delayMs = computeNextLiveRefreshDelayMs({
+      baseIntervalMs: this.autoRefreshIntervalMs,
+      altitudeDeg: this.cachedAstroState?.altitudeDeg,
+      nowMs: Date.now(),
+    });
+    if (delayMs === null) return;
+
+    this.liveRefreshTimer = window.setTimeout(() => {
+      this.liveRefreshTimer = undefined;
+      this.runLiveTick();
+    }, delayMs);
+  }
+
+  /**
+   * Efficient real-time tick executed only when no time override is active and the card
+   * is visible on screen. Reuses cached elevation & map obstacles, skips redundant worker
+   * raycasts below the angular deadband / below horizon, and only gently re-frames an
+   * untouched camera when the Moon crosses the horizon or drifts >= 3°.
+   */
+  private runLiveTick(): void {
+    if (!this.isLiveTrackingActive() || !this.isDocumentAndViewportVisible()) {
+      return;
+    }
+    if (!this.deckOverlay) {
+      this.configureAutoRefresh();
+      return;
+    }
+
+    const effectiveDate = this.getEffectiveDate();
+    const zoom = this.map ? this.map.getZoom() : this.baseZoom;
+    const prevState = this.cachedAstroState;
+
+    const state = calculateMoonAndSunState({
+      date: effectiveDate,
+      lat: this.latitude,
+      lng: this.longitude,
+      zoom,
+      groundElevation: this.cachedGroundElevation,
+    });
+
+    this.cachedAstroState = state;
+    this.lastLiveUpdateMs = effectiveDate.getTime();
+
+    if (
+      !this.userHasMovedCamera &&
+      this.lastAutoFramedMoon &&
+      shouldAutoReframeOnLiveTick({
+        lastFramedAltDeg: this.lastAutoFramedMoon.altitudeDeg,
+        lastFramedAziDeg: this.lastAutoFramedMoon.azimuthDeg,
+        currentAltDeg: state.altitudeDeg,
+        currentAziDeg: state.azimuthDeg,
+      })
+    ) {
+      this.frameCameraForMoon(
+        state,
+        true,
+        this.cachedObstacles.buildings.length > 0 ? this.cachedObstacles.buildings : undefined
       );
     }
+
+    const stayedBelowHorizon =
+      prevState !== undefined && prevState.altitudeDeg <= 0 && state.altitudeDeg <= 0;
+
+    if (!stayedBelowHorizon) {
+      this.updateVisibilityHighlight(state.altitudeDeg, state.azimuthDeg, false, true);
+    }
+
+    this.emitStatus(effectiveDate);
+    this.renderDeckLayers();
+    this.configureAutoRefresh();
   }
 
   private initResizeObserver(): void {
@@ -665,6 +817,11 @@ export class LunarMap extends LitElement {
       controlsSafeLeftPx: leftPx,
       controlsSafeTopPx: topPx,
     });
+
+    this.lastAutoFramedMoon = {
+      altitudeDeg: initialState.altitudeDeg,
+      azimuthDeg: initialState.azimuthDeg,
+    };
 
     this.map = new maplibregl.Map({
       container: this.mapContainer,
@@ -924,6 +1081,11 @@ export class LunarMap extends LitElement {
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    this.lastAutoFramedMoon = {
+      altitudeDeg: state.altitudeDeg,
+      azimuthDeg: state.azimuthDeg,
+    };
 
     if (animate && !prefersReducedMotion) {
       this.map.easeTo({ ...cameraOptions, duration: 650, essential: true });
@@ -1230,7 +1392,22 @@ export class LunarMap extends LitElement {
     if (!force && key === this.lastVisibilityKey) {
       return;
     }
+    if (
+      !force &&
+      this.lastVisibilityAngle &&
+      localSig === this.lastVisibilityObstaclesSig &&
+      !shouldRecomputeVisibility({
+        lastAltDeg: this.lastVisibilityAngle.altitudeDeg,
+        lastAziDeg: this.lastVisibilityAngle.azimuthDeg,
+        currentAltDeg: altitudeDeg,
+        currentAziDeg: azimuthDeg,
+      })
+    ) {
+      return;
+    }
     this.lastVisibilityKey = key;
+    this.lastVisibilityAngle = { altitudeDeg, azimuthDeg };
+    this.lastVisibilityObstaclesSig = localSig;
     this.lastVisibilityDispatchMs = performance.now();
 
     const jobId = ++this.latestJobId;
@@ -1287,6 +1464,9 @@ export class LunarMap extends LitElement {
     });
 
     this.cachedAstroState = state;
+    if (!hasTimeOverride(this.date)) {
+      this.lastLiveUpdateMs = effectiveDate.getTime();
+    }
 
     if (frameCamera) {
       this.userHasMovedCamera = false;
@@ -1302,6 +1482,9 @@ export class LunarMap extends LitElement {
 
     this.emitStatus(effectiveDate);
     this.renderDeckLayers();
+    if (!playbackTrack && this.isLiveTrackingActive()) {
+      this.configureAutoRefresh();
+    }
   }
 
   private renderDeckLayers(): void {
