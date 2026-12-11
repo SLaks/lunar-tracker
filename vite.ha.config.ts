@@ -8,6 +8,7 @@ import { defineConfig } from 'vite';
  */
 export default defineConfig({
   base: './',
+  publicDir: false,
   resolve: {
     alias: {
       '@': path.resolve(__dirname, '.'),
@@ -26,6 +27,7 @@ export default defineConfig({
   build: {
     outDir: 'dist-ha',
     assetsDir: '',
+    copyPublicDir: false,
     emptyOutDir: true,
     sourcemap: false,
     cssCodeSplit: false,
