@@ -68,6 +68,90 @@ export function shiftLocalDateTime(
   };
 }
 
+export interface ParsedCoordinates {
+  latitude: number;
+  longitude: number;
+}
+
+/**
+ * Extracts a (latitude, longitude) coordinate pair from an arbitrary string such as:
+ * - "37.42182, -122.08444" or "40.6985 -73.6523"
+ * - "lat: 51.5074, lng: -0.1278" or "Building 43 at (37.42182, -122.08444)"
+ * - "37.42182° N, 122.08444° W" (honors N/S/E/W cardinal signs)
+ * - Google Maps / Apple Maps URLs ("https://www.google.com/maps/@40.7484,-73.9857,17z")
+ *
+ * Returns null if no valid latitude [-90, 90] and longitude [-180, 180] pair is found.
+ */
+export function parseCoordinatesFromText(input: string): ParsedCoordinates | null {
+  if (!input || typeof input !== 'string') return null;
+
+  // Normalize Unicode minus/en-dash signs so copy-pasted negative coordinates parse cleanly
+  const normalized = input.replace(/[\u2212\u2013]/g, '-');
+
+  // Prefer explicit @lat,lng coordinates when pasting Google Maps-style URLs
+  const atMatch = normalized.match(/@([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)/);
+  if (atMatch) {
+    const lat = Number(atMatch[1]);
+    const lng = Number(atMatch[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+      return { latitude: lat, longitude: lng };
+    }
+  }
+
+  interface NumberToken {
+    value: number;
+    hasDecimal: boolean;
+    cardinal: 'N' | 'S' | 'E' | 'W' | null;
+  }
+
+  const tokens: NumberToken[] = [];
+  const tokenRegex = /([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*°?\s*([NSEW])(?![A-Za-z]))?/gi;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRegex.exec(normalized)) !== null) {
+    const rawNum = match[1];
+    const value = Number(rawNum);
+    if (!Number.isFinite(value)) continue;
+    const cardinal = match[2] ? (match[2].toUpperCase() as 'N' | 'S' | 'E' | 'W') : null;
+    tokens.push({
+      value,
+      hasDecimal: rawNum.includes('.'),
+      cardinal,
+    });
+  }
+
+  if (tokens.length < 2) return null;
+
+  const toPair = (a: NumberToken, b: NumberToken): ParsedCoordinates | null => {
+    let lat = a.value;
+    let lng = b.value;
+    if (a.cardinal === 'S') lat = -Math.abs(lat);
+    else if (a.cardinal === 'N') lat = Math.abs(lat);
+    if (b.cardinal === 'W') lng = -Math.abs(lng);
+    else if (b.cardinal === 'E') lng = Math.abs(lng);
+
+    if (Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+      return { latitude: lat, longitude: lng };
+    }
+    return null;
+  };
+
+  // First pass: prefer adjacent pairs where both numbers include decimals (avoids street/building numbers like "Building 43: 37.42, -122.08")
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (tokens[i].hasDecimal && tokens[i + 1].hasDecimal) {
+      const pair = toPair(tokens[i], tokens[i + 1]);
+      if (pair) return pair;
+    }
+  }
+
+  // Second pass: fall back to the first valid adjacent pair (supports integer coordinates like "40, -73")
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const pair = toPair(tokens[i], tokens[i + 1]);
+    if (pair) return pair;
+  }
+
+  return null;
+}
+
 export function computeScaleForZoom(zoom: number): {
   scaleFactor: number;
   visualDistanceMeters: number;
@@ -323,6 +407,15 @@ export function projectEnuPointToViewport(params: {
 }
 
 export const MIN_3D_PITCH_DEG = 45;
+/**
+ * Preferred camera bearing offset from the Moon's azimuth (degrees).
+ * Viewing the sightline from a three-quarter side profile (~68° off-azimuth) prevents
+ * head-on foreshortening so the Moon's vertical elevation angle above surrounding buildings
+ * is immediately legible while keeping forward 3D depth across the neighborhood.
+ */
+export const PREFERRED_SIDE_BEARING_OFFSET_DEG = 68;
+/** Minimum off-azimuth angle (from 0°/180°) considered clearly un-foreshortened. */
+export const MIN_SIDE_PROFILE_OFFSET_DEG = 35;
 
 export interface SafeViewportRegion {
   minX: number;
@@ -451,7 +544,8 @@ export function computeEffectiveMoonDistanceMeters(params: {
     controlsSafeLeftPx = 280,
     controlsSafeTopPx = 310,
   } = params;
-  const baseDistance = computeScaleForZoom(zoom).visualDistanceMeters;
+  const { visualDistanceMeters: baseDistance, moonRadius: baseMoonRadius } =
+    computeScaleForZoom(zoom);
   if (altitudeDeg <= 0) {
     return baseDistance;
   }
@@ -490,19 +584,32 @@ export function computeEffectiveMoonDistanceMeters(params: {
   const maxDepthSafeRayPx = mLook < -0.05 ? (focalLengthPx * 0.28) / -mLook : Infinity;
   const perspectiveBoost = mLook < 0 ? 1.24 : 1.0;
 
+  // Centering the (origin, moon) vertical midpoint shifts the camera center forward along the ground
+  // plane by ~mUp/(2*cosPitch), bringing both endpoints closer to the camera by ~(mUp*tanPitch - mLook)/2.
+  // Accounting for this exact depth reduction prevents lateral overflow on narrow portrait viewports.
+  const tanPitch = Math.min(5.5, sinPitch / Math.max(0.12, cosPitch));
+  const depthShrinkCoeff = Math.max(0, mUp * tanPitch - mLook);
+
   const spanFactor = Math.max(0.32, mUp);
   const targetVerticalSpanPx = clamp(region.usableHeight * 0.34, 80, safeHeight * 0.38);
   const idealRayPx = targetVerticalSpanPx / (spanFactor * perspectiveBoost);
 
-  // Reserve room for the full moon disk radius (~22-40px) + origin marker + edge margins
-  const estMoonRadiusPx = clamp(Math.min(region.usableWidth, region.usableHeight) * 0.058, 22, 40);
+  // Reserve room for the full moon disk radius (~22-40px, or higher when zoomed in) + origin marker + edge margins
+  const desiredRadiusPx = clamp(Math.min(region.usableWidth, region.usableHeight) * 0.058, 22, 40);
+  const minFloorRadiusPx = (baseMoonRadius * 1.1) / (mpp * 0.8);
+  const estMoonRadiusPx = Math.min(
+    Math.min(region.usableWidth, region.usableHeight) * 0.16,
+    Math.max(desiredRadiusPx, minFloorRadiusPx)
+  );
   const maxSafeVertSpanPx = Math.max(48, region.usableHeight - estMoonRadiusPx * 2 - 44);
   const maxSafeHorizSpanPx = Math.max(48, region.usableWidth - estMoonRadiusPx * 2 - 40);
 
   const maxVertRayPx =
     mUp > 0.08 ? maxSafeVertSpanPx / (mUp * perspectiveBoost) : safeHeight * 0.65;
-  const maxLateralRayPx =
-    mRight > 0.05 ? maxSafeHorizSpanPx / (mRight * perspectiveBoost) : Infinity;
+  const lateralDenom =
+    mRight * (mLook < 0 ? 1.06 : 1.04) +
+    (maxSafeHorizSpanPx / (2 * focalLengthPx)) * depthShrinkCoeff;
+  const maxLateralRayPx = mRight > 0.05 ? maxSafeHorizSpanPx / lateralDenom : Infinity;
 
   const minRayPx = Math.min(region.usableWidth, region.usableHeight) * 0.2;
   const maxRayPx = Math.min(
@@ -568,14 +675,30 @@ export function computeClearMoonRadiusMeters(params: {
 }
 
 /**
- * Computes camera bearing, pitch, zoom, and center so that:
- * 1) The view is ALWAYS oblique 3D (pitch >= MIN_3D_PITCH_DEG = 45°, never top-down) so the
- *    vertical elevation angle of the moon and 3D buildings are clearly visible,
- * 2) When the moon is above the horizon, both the initial spot and the full moon disk are
- *    strictly inside the viewport (across landscape, portrait, square, and ultrawide screens)
- *    and clear of the top-left HUD controls panel whenever space permits, and
- * 3) When `isCameraOccluded` is provided, the camera orbits/adjusts within 3D pitch bounds so
- *    no building occludes the initial spot.
+ * Computes initial-viewport camera bearing, pitch, zoom, and center satisfying all framing specs:
+ *
+ * - **C1 (Vertical angle clarity / three-quarter side profile):** Prefers a bearing offset of
+ *   `±PREFERRED_SIDE_BEARING_OFFSET_DEG` (±68°) from the Moon's azimuth so the 3D sightline
+ *   sweeps diagonally across the viewport instead of foreshortening into a vertical line,
+ *   making the Moon's vertical elevation angle immediately readable across low, mid, and high
+ *   altitudes (preferring +68° — observer lower-right, Moon upper-left — on ties, and mirroring
+ *   to -68° whenever HUD or building geometry favors it).
+ * - **C2 (Oblique 3D pitch):** Always keeps `pitch >= MIN_3D_PITCH_DEG` (45°, never top-down),
+ *   smoothly ranging from 78° near the horizon to 60° near zenith.
+ * - **C3 (Distance parity):** Uses `computeEffectiveMoonDistanceMeters()` identically to the live
+ *   renderer so framed and rendered Moon positions match exactly.
+ * - **C4 (Observer in bounds):** Keeps the observer spot in front of the camera with >= 16px margin.
+ * - **C5 (Full Moon disk in bounds):** Keeps `moonCenter ± moonRadiusPx` in front of the camera
+ *   with >= 10px margin across landscape, portrait, square, and ultrawide viewports.
+ * - **C6 (Vertical order, separation & legibility):** Keeps the Moon visually above the observer
+ *   (`moonScreenY < originScreenY`), separated by `>= moonRadiusPx + 14px`, with radius >= 22px.
+ * - **C7 (HUD avoidance):** Keeps observer and full Moon disk clear of the top-left HUD rectangle
+ *   whenever safe space exists (right of HUD on landscape; centered below HUD on portrait).
+ * - **C8 (Building occlusion avoidance):** When `isCameraOccluded` is provided, searches oblique
+ *   3D bearings/pitches/zooms so no foreground building occludes the observer spot.
+ * - **C9 (Below-horizon continuity):** When `altitudeDeg <= 0`, frames the observer spot cleanly
+ *   in the HUD-safe region with oblique 3D pitch and the same +68° side-profile bearing so
+ *   moonrise/moonset transitions do not snap-rotate the camera.
  */
 export function computeMoonFramingCamera(params: {
   observerLat: number;
@@ -615,7 +738,52 @@ export function computeMoonFramingCamera(params: {
     controlsSafeTopPx,
   });
 
+  // Candidate bearing offsets ordered outward from the preferred three-quarter side profiles (±68°),
+  // reserving foreshortened head-on (0°) and tail-on (180°) angles strictly as last-resort fallbacks.
+  const sideBearingOffsets = [
+    PREFERRED_SIDE_BEARING_OFFSET_DEG,
+    -PREFERRED_SIDE_BEARING_OFFSET_DEG,
+    55,
+    -55,
+    80,
+    -80,
+    45,
+    -45,
+    95,
+    -95,
+    35,
+    -35,
+    110,
+    -110,
+    25,
+    -25,
+    130,
+    -130,
+    15,
+    -15,
+    150,
+    -150,
+    0,
+    180,
+  ];
+
+  const computeSideProfileBearingCost = (deltaBearing: number): number => {
+    const absDelta = Math.abs(deltaBearing);
+    const deviationFromIdeal = Math.abs(absDelta - PREFERRED_SIDE_BEARING_OFFSET_DEG);
+    // Penalize near head-on (< 35°) or tail-on (> 145°) views where vertical elevation foreshortens
+    const foreshorteningPenalty =
+      absDelta < MIN_SIDE_PROFILE_OFFSET_DEG
+        ? (MIN_SIDE_PROFILE_OFFSET_DEG - absDelta) * 1.2
+        : absDelta > 180 - MIN_SIDE_PROFILE_OFFSET_DEG
+          ? (absDelta - (180 - MIN_SIDE_PROFILE_OFFSET_DEG)) * 1.2
+          : 0;
+    // Tiny deterministic tie-breaker preferring +68° (Moon upper-left, observer lower-right) over -68°
+    const tieBreak = deltaBearing < 0 ? 0.25 : 0;
+    return deviationFromIdeal + foreshorteningPenalty + tieBreak;
+  };
+
   // Below horizon: place initial spot cleanly inside the HUD-safe region with oblique 3D pitch (>= MIN_3D_PITCH_DEG)
+  // and the same side-profile bearing offset so moonrise/moonset transitions stay smooth.
   if (altitudeDeg <= 0) {
     const scale = computeScaleForZoom(baseZoom);
     const defaultPitch = 65;
@@ -675,25 +843,26 @@ export function computeMoonFramingCamera(params: {
       };
     };
 
-    let bestBearing = baseBearing;
+    const preferredBelowBearing =
+      (((baseBearing + PREFERRED_SIDE_BEARING_OFFSET_DEG) % 360) + 360) % 360;
+    let bestBearing = preferredBelowBearing;
     let bestPitch = defaultPitch;
     let bestZoom = baseZoom;
-    let bestCenterEnu = solveOriginCenter(baseBearing, defaultPitch, baseZoom).centerEnu;
+    let bestCenterEnu = solveOriginCenter(preferredBelowBearing, defaultPitch, baseZoom).centerEnu;
 
     if (isCameraOccluded) {
-      const bearingOffsets = [0, 20, -20, 45, -45, 75, -75, 110, -110, 145, -145, 180];
       const pitchCandidates = [65, 58, 52, MIN_3D_PITCH_DEG];
       const zoomCandidates = [baseZoom, Math.min(18.6, baseZoom + 0.8)];
       let bestScore = Infinity;
 
       for (const zoom of zoomCandidates) {
         for (const pitch of pitchCandidates) {
-          for (const deltaB of bearingOffsets) {
+          for (const deltaB of sideBearingOffsets) {
             const candBearing = (((baseBearing + deltaB) % 360) + 360) % 360;
             const { centerEnu, cameraPosEnu } = solveOriginCenter(candBearing, pitch, zoom);
             if (!isCameraOccluded(cameraPosEnu)) {
               const score =
-                Math.abs(deltaB) +
+                computeSideProfileBearingCost(deltaB) +
                 Math.abs(pitch - defaultPitch) * 1.4 +
                 Math.abs(zoom - baseZoom) * 35;
               if (score < bestScore) {
@@ -705,7 +874,7 @@ export function computeMoonFramingCamera(params: {
               }
             }
           }
-          if (bestScore < 25) break;
+          if (bestScore < 20) break;
         }
         if (bestScore < Infinity) break;
       }
@@ -746,6 +915,7 @@ export function computeMoonFramingCamera(params: {
     insideSafeRegion: boolean;
     insideViewport: boolean;
     separatedFromOrigin: boolean;
+    moonAboveOrigin: boolean;
     score: number;
   }
 
@@ -892,13 +1062,14 @@ export function computeMoonFramingCamera(params: {
         : 0;
     const separatedFromOrigin = separationPx >= moonRadiusPx + 14;
 
+    const moonAboveOrigin = originInFront && moonInFront && moonScreenY < originScreenY;
     const occluded = isCameraOccluded ? isCameraOccluded(cameraPosEnu) : false;
 
     const score =
-      Math.abs(deltaBearing) * 1.0 +
+      computeSideProfileBearingCost(deltaBearing) +
       Math.abs(safePitch - basePitch) * 1.4 +
       Math.abs(zoom - baseZoom) * 35 +
-      (moonInFront && originInFront && moonScreenY >= originScreenY ? 25 : 0);
+      (moonAboveOrigin ? 0 : 40);
 
     return {
       framing: {
@@ -914,24 +1085,36 @@ export function computeMoonFramingCamera(params: {
       insideSafeRegion,
       insideViewport,
       separatedFromOrigin,
+      moonAboveOrigin,
       score,
     };
   };
 
-  // Fast path: baseline directly behind observer toward the moon
-  const baseline = evaluateCandidate(0, basePitch, baseZoom);
+  // Fast path: primary (+68°) then mirrored (-68°) three-quarter side profile at ideal pitch/zoom.
+  // Both display the Moon's vertical elevation angle clearly without head-on foreshortening.
+  const primarySide = evaluateCandidate(PREFERRED_SIDE_BEARING_OFFSET_DEG, basePitch, baseZoom);
   if (
-    !baseline.occluded &&
-    baseline.insideSafeRegion &&
-    baseline.separatedFromOrigin
+    !primarySide.occluded &&
+    primarySide.insideSafeRegion &&
+    primarySide.separatedFromOrigin &&
+    primarySide.moonAboveOrigin
   ) {
-    return baseline.framing;
+    return primarySide.framing;
   }
 
-  // Search oblique 3D bearing, pitch (>= MIN_3D_PITCH_DEG), and slight zoom adjustments.
-  // Never drop below MIN_3D_PITCH_DEG (45°) so the vertical angle is always clearly visible,
-  // and never pick an off-screen candidate over an on-screen one.
-  const bearingOffsets = [0, 15, -15, 30, -30, 45, -45, 65, -65, 85, -85, 110, -110, 140, -140, 180];
+  const mirrorSide = evaluateCandidate(-PREFERRED_SIDE_BEARING_OFFSET_DEG, basePitch, baseZoom);
+  if (
+    !mirrorSide.occluded &&
+    mirrorSide.insideSafeRegion &&
+    mirrorSide.separatedFromOrigin &&
+    mirrorSide.moonAboveOrigin
+  ) {
+    return mirrorSide.framing;
+  }
+
+  // Search oblique 3D bearings (ordered outward from ±68°), pitches (>= MIN_3D_PITCH_DEG),
+  // and slight zoom adjustments. Never drop below MIN_3D_PITCH_DEG (45°), and strictly
+  // prioritize unoccluded, HUD-safe, separated, moon-above-origin candidates.
   const rawPitches = [basePitch, Math.min(basePitch, 64), 56, 50, MIN_3D_PITCH_DEG];
   const pitchCandidates: number[] = [];
   for (const p of rawPitches) {
@@ -947,38 +1130,46 @@ export function computeMoonFramingCamera(params: {
     ? [baseZoom, Math.min(18.6, baseZoom + 0.8), Math.max(16.0, baseZoom - 0.6)]
     : [baseZoom, Math.max(16.0, baseZoom - 0.6)];
 
-  let bestTier1: EvaluatedCandidate | null = null; // Unoccluded + safe region + separated
-  let bestTier2: EvaluatedCandidate | null = null; // Unoccluded + inside viewport
-  let bestTier3: EvaluatedCandidate | null = null; // Inside safe region + separated (even if courtyard occludes all 45°+ angles)
-  let bestTier4: EvaluatedCandidate | null = null; // Inside viewport
+  let bestTier1: EvaluatedCandidate | null = null; // Unoccluded + safe region + separated + moon above origin
+  let bestTier2: EvaluatedCandidate | null = null; // Unoccluded + inside viewport + moon above origin
+  let bestTier3: EvaluatedCandidate | null = null; // Unoccluded + inside viewport
+  let bestTier4: EvaluatedCandidate | null = null; // Inside safe region + separated (enclosed courtyard fallback)
+  let bestTier5: EvaluatedCandidate | null = null; // Inside viewport
 
   const consider = (cand: EvaluatedCandidate) => {
-    if (!cand.occluded && cand.insideSafeRegion && cand.separatedFromOrigin) {
+    if (!cand.occluded && cand.insideSafeRegion && cand.separatedFromOrigin && cand.moonAboveOrigin) {
       if (!bestTier1 || cand.score < bestTier1.score) bestTier1 = cand;
-    } else if (!cand.occluded && cand.insideViewport) {
+    } else if (!cand.occluded && cand.insideViewport && cand.moonAboveOrigin) {
       if (!bestTier2 || cand.score < bestTier2.score) bestTier2 = cand;
-    } else if (cand.insideSafeRegion && cand.separatedFromOrigin) {
+    } else if (!cand.occluded && cand.insideViewport) {
       if (!bestTier3 || cand.score < bestTier3.score) bestTier3 = cand;
-    } else if (cand.insideViewport) {
+    } else if (cand.insideSafeRegion && cand.separatedFromOrigin) {
       if (!bestTier4 || cand.score < bestTier4.score) bestTier4 = cand;
+    } else if (cand.insideViewport) {
+      if (!bestTier5 || cand.score < bestTier5.score) bestTier5 = cand;
     }
   };
 
-  consider(baseline);
+  consider(primarySide);
+  consider(mirrorSide);
 
   for (const zoom of zoomCandidates) {
     for (const pitch of pitchCandidates) {
-      for (const deltaB of bearingOffsets) {
-        if (deltaB === 0 && Math.abs(pitch - basePitch) < 0.01 && Math.abs(zoom - baseZoom) < 0.01) {
+      for (const deltaB of sideBearingOffsets) {
+        if (
+          Math.abs(deltaB) === PREFERRED_SIDE_BEARING_OFFSET_DEG &&
+          Math.abs(pitch - basePitch) < 0.01 &&
+          Math.abs(zoom - baseZoom) < 0.01
+        ) {
           continue;
         }
         consider(evaluateCandidate(deltaB, pitch, zoom));
       }
-      if (bestTier1 && bestTier1.score < 32) {
+      if (bestTier1 && bestTier1.score < 22) {
         break;
       }
     }
-    if (bestTier1 && bestTier1.score < 45) {
+    if (bestTier1 && bestTier1.score < 35) {
       break;
     }
   }
@@ -988,7 +1179,8 @@ export function computeMoonFramingCamera(params: {
     bestTier2?.framing ??
     bestTier3?.framing ??
     bestTier4?.framing ??
-    baseline.framing
+    bestTier5?.framing ??
+    primarySide.framing
   );
 }
 

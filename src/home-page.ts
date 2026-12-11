@@ -6,6 +6,7 @@ import { DEFAULT_LATITUDE, DEFAULT_LONGITUDE } from './lunar-map';
 import {
   formatLocalDate,
   formatLocalTime,
+  parseCoordinatesFromText,
   parseLocalDateTime,
   shiftLocalDateTime,
 } from './lunar';
@@ -273,6 +274,12 @@ export class LunarHomePage extends LitElement {
 
     .coord-input {
       width: 96px;
+    }
+
+    .paste-coord-input {
+      flex: 1 1 260px;
+      min-width: 220px;
+      max-width: 480px;
     }
 
     .date-input {
@@ -654,11 +661,14 @@ export class LunarHomePage extends LitElement {
 
   @query('lunar-map') private _lunarMap?: LunarMap;
   @query('.stage-outer') private _stageOuter?: HTMLDivElement;
+  @query('.paste-coord-input') private _pasteInput?: HTMLInputElement;
 
   @state() private _lat = DEFAULT_LATITUDE;
   @state() private _lng = DEFAULT_LONGITUDE;
   @state() private _locating = false;
   @state() private _geoError = '';
+  @state() private _showPasteCoords = false;
+  @state() private _pasteCoordText = '';
 
   @state() private _overrideTime = false;
   @state() private _customDate = '';
@@ -746,6 +756,69 @@ export class LunarHomePage extends LitElement {
       this._lat = val;
     } else if (axis === 'lng' && val >= -180 && val <= 180) {
       this._lng = val;
+    }
+  }
+
+  private applyPastedCoordinates(rawText: string): boolean {
+    const parsed = parseCoordinatesFromText(rawText);
+    if (!parsed) {
+      this._geoError = 'Could not find a valid latitude & longitude pair in that text.';
+      return false;
+    }
+    this._geoError = '';
+    this._lat = parsed.latitude;
+    this._lng = parsed.longitude;
+    this._showPasteCoords = false;
+    this._pasteCoordText = '';
+    return true;
+  }
+
+  private async handlePasteCoordsButtonClick(): Promise<void> {
+    if (this._showPasteCoords) {
+      this._showPasteCoords = false;
+      this._pasteCoordText = '';
+      this._geoError = '';
+      return;
+    }
+
+    this._geoError = '';
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+      try {
+        const clipText = await navigator.clipboard.readText();
+        if (clipText && this.applyPastedCoordinates(clipText)) {
+          return;
+        }
+        if (clipText) {
+          this._pasteCoordText = clipText;
+        }
+      } catch {
+        // Clipboard read may be blocked in sandboxed iframes; fall back cleanly to inline paste box
+      }
+    }
+
+    this._showPasteCoords = true;
+    await this.updateComplete;
+    this._pasteInput?.focus();
+    this._pasteInput?.select();
+  }
+
+  private handlePasteInputEvent(e: ClipboardEvent): void {
+    const pasted = e.clipboardData?.getData('text') ?? '';
+    if (pasted && parseCoordinatesFromText(pasted)) {
+      e.preventDefault();
+      this.applyPastedCoordinates(pasted);
+    }
+  }
+
+  private handlePasteKeyDown(e: KeyboardEvent): void {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      this.applyPastedCoordinates(this._pasteCoordText);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      this._showPasteCoords = false;
+      this._pasteCoordText = '';
+      this._geoError = '';
     }
   }
 
@@ -964,6 +1037,14 @@ export class LunarHomePage extends LitElement {
                 >
                   ${this._locating ? 'Locating…' : 'Use My Location'}
                 </button>
+                <button
+                  type="button"
+                  class="ctrl-btn ${this._showPasteCoords ? 'active' : ''}"
+                  title="Paste any text or map URL containing latitude and longitude"
+                  @click=${this.handlePasteCoordsButtonClick}
+                >
+                  Paste Lat/Lng
+                </button>
               </div>
 
               <div class="control-group">
@@ -993,6 +1074,44 @@ export class LunarHomePage extends LitElement {
 
               ${this._geoError ? html`<span class="geo-notice">${this._geoError}</span>` : ''}
             </div>
+
+            ${this._showPasteCoords
+              ? html`
+                  <div class="control-row">
+                    <span class="group-label">Paste Coords</span>
+                    <input
+                      class="ctrl-input paste-coord-input"
+                      type="text"
+                      placeholder="Paste any string or map URL with lat & lng (e.g. 40.6985, -73.6524)…"
+                      .value=${this._pasteCoordText}
+                      @input=${(e: Event) => {
+                        this._pasteCoordText = (e.target as HTMLInputElement).value;
+                        if (this._geoError) this._geoError = '';
+                      }}
+                      @paste=${this.handlePasteInputEvent}
+                      @keydown=${this.handlePasteKeyDown}
+                    />
+                    <button
+                      type="button"
+                      class="ctrl-btn active"
+                      @click=${() => this.applyPastedCoordinates(this._pasteCoordText)}
+                    >
+                      Go
+                    </button>
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      @click=${() => {
+                        this._showPasteCoords = false;
+                        this._pasteCoordText = '';
+                        this._geoError = '';
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                `
+              : ''}
 
             <div class="control-row">
               <div class="control-group">

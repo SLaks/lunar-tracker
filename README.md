@@ -26,8 +26,8 @@ Lunar Tracker is a 3D lunar sightline, phase, and urban building-obstruction vis
 - **Real-Time & Custom-Time Lunar Ephemeris**: Computes lunar altitude, azimuth, solar direction, and illumination percentage using `suncalc` v2.
 - **3D Textured Phase-Lit Moon**: Renders an interleaved WebGL 3D lunar sphere via `deck.gl` (`SimpleMeshLayer` + `MapboxOverlay`) with parallax-compensated directional sunlight so the lit limb matches Earth's true observed phase at urban zoom levels.
 - **3D Building Raycasting & Smooth Vector Clear Areas**: Tests exact 3D line-of-sight intersections against extruded OpenFreeMap building footprints in a dedicated Web Worker. When blocked, `polyclip-ts` boolean shadow subtraction computes smooth, anti-aliased emerald polygons showing nearby unobstructed streets and plazas.
-- **Oblique Viewport-Safe Camera Framing**: Closed-form camera solver guarantees an oblique 3D perspective (`pitch >= 45°`, never top-down), keeps both the observer marker and Moon inside desktop, square, and portrait viewports, and rotates bearing automatically if a foreground building occludes the initial spot.
-- **Smooth Sky Timelapse & Browser Geolocation**: Watch the Moon arc smoothly across the sky at `1×`, `3×`, or `8×` speed with live-updating phase and shadows, or snap directly to your device's current coordinates.
+- **Oblique Side-Profile Viewport-Safe Camera Framing**: Closed-form camera solver prefers a three-quarter side-profile bearing (`±68°` off azimuth) so the Moon's vertical elevation angle reads clearly above buildings, guarantees an oblique 3D perspective (`pitch >= 45°`, never top-down), keeps both the observer marker and Moon inside desktop, square, and portrait viewports, and rotates bearing automatically if a foreground building occludes the initial spot.
+- **Smooth Sky Timelapse, Geolocation & Coordinate Paste**: Watch the Moon arc smoothly across the sky at `1×`, `3×`, or `8×` speed with live-updating phase and shadows, snap to your device's current coordinates, or paste any string or map URL containing latitude and longitude to jump straight there.
 - **Zero-Bloat Home Assistant Bundle**: Built via a separate Vite entrypoint (`dist-ha/lunar-tracker-card.js`) whose initial payload is a tiny Lit shell; MapLibre GL JS, deck.gl, luma.gl, `polyclip-ts`, and the visibility worker load dynamically on first card render with a loading indicator.
 - **Home Assistant Sections & Masonry Ready**: Implements both `getGridOptions()` (Sections layout + HA's card-height row resizing) and `getCardSize()` (Masonry layout), with CSS flexbox sizing so the 3D map stretches or shrinks cleanly to fill the card height.
 
@@ -200,6 +200,23 @@ grid_options:
   - Fast AABB/height slab rejection and spatial bounding-box pre-filtering discard distant buildings/streets before structured-cloning to the Web Worker.
   - Worker caches `closestBuilding` geometry by obstacle signature and discards stale out-of-order jobs via monotonically increasing `jobId`.
   - Deck.gl layer data arrays, accessors, lighting effects, and color tuples are memoized to avoid redundant WebGL buffer uploads during 60fps camera interaction.
+
+### Initial-Viewport Camera Framing Specification
+
+`computeMoonFramingCamera()` in `src/lunar.ts` enforces the following 10 invariants (all covered by unit tests in `src/lunar.test.ts`):
+
+| ID | Constraint / Spec | Guarantee |
+| :--- | :--- | :--- |
+| **C1** | **Three-quarter side-profile bearing (vertical angle clarity)** | Prefers `±68°` (`PREFERRED_SIDE_BEARING_OFFSET_DEG`) off the Moon's azimuth rather than head-on `0°`, so the 3D sightline sweeps diagonally across the viewport and its projected screen elevation angle increases strictly monotonically with astronomical altitude (preferring `+68°` — observer lower-right, Moon upper-left — and mirroring to `-68°` if HUD or buildings favor it). |
+| **C2** | **Always oblique 3D pitch** | Camera `pitch` is always `>= 45°` (`MIN_3D_PITCH_DEG`, never top-down), smoothly ranging from `78°` near the horizon to `60°` near zenith when unoccluded. |
+| **C3** | **Renderer–framer distance parity** | `computeEffectiveMoonDistanceMeters()` called by the renderer with the framed `(zoom, bearing, pitch)` matches `framing.visualDistanceMeters` exactly. |
+| **C4** | **Observer strictly inside viewport** | Observer marker projects in front of the camera (`depth > 0`) with `>= 16px` margin from all viewport edges across landscape, compact, short ultrawide, square, and portrait viewports. |
+| **C5** | **Full Moon disk strictly inside viewport** | Above the horizon, `moonCenter ± moonRadiusPx` projects in front of the camera with `>= 10px` margin from all viewport edges. |
+| **C6** | **Vertical order, separation & legibility** | Above the horizon, `moonScreenY < originScreenY`, screen separation is `>= moonRadiusPx + 14px`, and disk radius is `>= 21.5px` (~44–80 px diameter). |
+| **C7** | **Top-left HUD overlay avoidance** | When a host reserves top-left overlay insets (`controlsSafeLeftPx`, `controlsSafeTopPx`) and safe space exists, neither the observer nor the full Moon disk overlaps the HUD (shifted right on landscape; sightline midpoint centered horizontally below the HUD on portrait). |
+| **C8** | **Building occlusion avoidance** | When `isCameraOccluded` is provided, searches oblique 3D bearings (ordered outward from `±68°`), pitches (`>= 45°`), and zoom so no foreground building occludes the observer, gracefully falling back to the best on-screen `>= 45°` view inside inescapable 4-wall courtyards. |
+| **C9** | **Below-horizon framing continuity** | When `altitudeDeg <= 0`, keeps the observer in the HUD-safe region with oblique 3D pitch, occlusion avoidance, and the same `+68°` side-profile bearing so moonrise/moonset transitions never snap-rotate the camera. |
+| **C10** | **Manual orbit safety** | `computeEffectiveMoonDistanceMeters()` bounds perspective magnification when `mLook < 0` so the Moon stays in front of the camera (`depth > 20m`) and on-screen even when orbited sideways (`±90°`) or `180°` opposite on narrow portrait screens. |
 
 ---
 

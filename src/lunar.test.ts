@@ -12,7 +12,10 @@ import {
   formatLocalDate,
   formatLocalTime,
   MIN_3D_PITCH_DEG,
+  MIN_SIDE_PROFILE_OFFSET_DEG,
+  parseCoordinatesFromText,
   parseLocalDateTime,
+  PREFERRED_SIDE_BEARING_OFFSET_DEG,
   projectEnuPointToViewport,
   shiftLocalDateTime,
   Vec3,
@@ -251,6 +254,70 @@ describe('local date/time formatting and parsing', () => {
   });
 });
 
+describe('parseCoordinatesFromText', () => {
+  it('extracts latitude and longitude from plain, labeled, and arbitrary strings', () => {
+    expect(parseCoordinatesFromText('37.42182, -122.08444')).toEqual({
+      latitude: 37.42182,
+      longitude: -122.08444,
+    });
+    expect(parseCoordinatesFromText('40.698494344692065 -73.65235043043303')).toEqual({
+      latitude: 40.698494344692065,
+      longitude: -73.65235043043303,
+    });
+    expect(parseCoordinatesFromText('lat: 51.5074, lng: -0.1278')).toEqual({
+      latitude: 51.5074,
+      longitude: -0.1278,
+    });
+    expect(parseCoordinatesFromText('foo 48.8566 bar 2.3522 baz')).toEqual({
+      latitude: 48.8566,
+      longitude: 2.3522,
+    });
+    expect(parseCoordinatesFromText('40.7128, −74.0060')).toEqual({
+      latitude: 40.7128,
+      longitude: -74.006,
+    });
+  });
+
+  it('prefers decimal coordinate pairs over leading integers and parses map URLs', () => {
+    expect(parseCoordinatesFromText('Building 43: 37.42182, -122.08444')).toEqual({
+      latitude: 37.42182,
+      longitude: -122.08444,
+    });
+    expect(
+      parseCoordinatesFromText('https://www.google.com/maps/place/Empire/@40.7484405,-73.9856644,17z')
+    ).toEqual({
+      latitude: 40.7484405,
+      longitude: -73.9856644,
+    });
+    expect(parseCoordinatesFromText('https://maps.google.com/?q=35.658581,139.745433')).toEqual({
+      latitude: 35.658581,
+      longitude: 139.745433,
+    });
+  });
+
+  it('honors N/S/E/W cardinal directions and integer coordinates', () => {
+    expect(parseCoordinatesFromText('37.42182° N, 122.08444° W')).toEqual({
+      latitude: 37.42182,
+      longitude: -122.08444,
+    });
+    expect(parseCoordinatesFromText('33.8688° S, 151.2093° E')).toEqual({
+      latitude: -33.8688,
+      longitude: 151.2093,
+    });
+    expect(parseCoordinatesFromText('40, -73')).toEqual({
+      latitude: 40,
+      longitude: -73,
+    });
+  });
+
+  it('returns null when fewer than two numbers or no valid lat/lng range exist', () => {
+    expect(parseCoordinatesFromText('')).toBeNull();
+    expect(parseCoordinatesFromText('no coordinates here')).toBeNull();
+    expect(parseCoordinatesFromText('only one number 37.42')).toBeNull();
+    expect(parseCoordinatesFromText('95.5, 200.1')).toBeNull();
+  });
+});
+
 describe('computeMoonFramingCamera', () => {
   const METERS_PER_DEG_LAT = 111320;
   const EARTH_CIRC = 40075000;
@@ -401,7 +468,92 @@ describe('computeMoonFramingCamera', () => {
     }
   });
 
-  it('centers the framed sightline below the HUD on portrait screens instead of pushing it off the right side', () => {
+  it('C1: uses a three-quarter side-profile bearing so vertical elevation angle increases monotonically on screen instead of foreshortening vertically', () => {
+    const viewports = [
+      { name: 'desktop landscape', width: 1280, height: 800, hudLeft: 0, hudTop: 0 },
+      { name: 'ha card landscape', width: 640, height: 420, hudLeft: 0, hudTop: 0 },
+      { name: 'portrait card', width: 390, height: 640, hudLeft: 0, hudTop: 0 },
+    ];
+
+    const smallestBearingDiff = (a: number, b: number): number => {
+      const diff = Math.abs((((a - b) % 360) + 540) % 360 - 180);
+      return diff;
+    };
+
+    for (const vp of viewports) {
+      const testAltitudes = [10, 30, 55, 80];
+      const screenElevationAngles: number[] = [];
+
+      for (const altitudeDeg of testAltitudes) {
+        const azimuthDeg = 185;
+        const framing = computeMoonFramingCamera({
+          observerLat: WEST_HEMPSTEAD_LAT,
+          observerLng: WEST_HEMPSTEAD_LNG,
+          altitudeDeg,
+          azimuthDeg,
+          viewportWidth: vp.width,
+          viewportHeight: vp.height,
+          controlsSafeLeftPx: vp.hudLeft,
+          controlsSafeTopPx: vp.hudTop,
+        });
+
+        // Camera bearing is offset by the preferred side-profile angle (±68°), never head-on (0°)
+        const offAzimuth = smallestBearingDiff(framing.bearing, azimuthDeg);
+        expect(offAzimuth).toBeGreaterThanOrEqual(MIN_SIDE_PROFILE_OFFSET_DEG);
+        expect(offAzimuth).toBeCloseTo(PREFERRED_SIDE_BEARING_OFFSET_DEG, 0);
+
+        const centerEnu = toCenterEnu(
+          WEST_HEMPSTEAD_LAT,
+          WEST_HEMPSTEAD_LNG,
+          framing.centerLat,
+          framing.centerLng
+        );
+        const moonEnu = azimuthAltitudeToEnu(azimuthDeg, altitudeDeg, framing.visualDistanceMeters);
+        const originProj = projectEnuPointToViewport({
+          pointEnu: [0, 0, 0],
+          centerEnu,
+          bearingDeg: framing.bearing,
+          pitchDeg: framing.pitch,
+          zoom: framing.zoom,
+          lat: WEST_HEMPSTEAD_LAT,
+          viewportWidth: vp.width,
+          viewportHeight: vp.height,
+        });
+        const moonProj = projectEnuPointToViewport({
+          pointEnu: moonEnu,
+          centerEnu,
+          bearingDeg: framing.bearing,
+          pitchDeg: framing.pitch,
+          zoom: framing.zoom,
+          lat: WEST_HEMPSTEAD_LAT,
+          viewportWidth: vp.width,
+          viewportHeight: vp.height,
+        });
+
+        const dx = Math.abs(moonProj.screenX - originProj.screenX);
+        const dy = originProj.screenY - moonProj.screenY; // positive = moon above observer
+        expect(dy).toBeGreaterThan(0);
+
+        // Non-zenith moons must sweep clearly horizontally (never a straight vertical line!)
+        if (altitudeDeg <= 55) {
+          expect(dx).toBeGreaterThan(40);
+        }
+
+        const screenElevationDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+        screenElevationAngles.push(screenElevationDeg);
+      }
+
+      // Projected screen elevation angle rises strictly monotonically from low -> mid -> high -> near-zenith
+      for (let i = 1; i < screenElevationAngles.length; i++) {
+        expect(screenElevationAngles[i]).toBeGreaterThan(screenElevationAngles[i - 1] + 5);
+      }
+      // Low moon (10°) appears genuinely shallow (< 30° on screen) while high moon (80°) appears steep (> 70°)
+      expect(screenElevationAngles[0]).toBeLessThan(30);
+      expect(screenElevationAngles[screenElevationAngles.length - 1]).toBeGreaterThan(70);
+    }
+  });
+
+  it('C7: centers the framed sightline midpoint below the HUD on portrait screens while preserving diagonal elevation angle', () => {
     const width = 390;
     const height = 844;
     const controlsSafeLeftPx = 250;
@@ -424,6 +576,16 @@ describe('computeMoonFramingCamera', () => {
       framing.centerLng
     );
     const moonEnu = azimuthAltitudeToEnu(185, 30, framing.visualDistanceMeters);
+    const originProj = projectEnuPointToViewport({
+      pointEnu: [0, 0, 0],
+      centerEnu,
+      bearingDeg: framing.bearing,
+      pitchDeg: framing.pitch,
+      zoom: framing.zoom,
+      lat: WEST_HEMPSTEAD_LAT,
+      viewportWidth: width,
+      viewportHeight: height,
+    });
     const moonProj = projectEnuPointToViewport({
       pointEnu: moonEnu,
       centerEnu,
@@ -435,9 +597,13 @@ describe('computeMoonFramingCamera', () => {
       viewportHeight: height,
     });
 
-    // Horizontally centered near 195px (never shoved right of 250px) and cleanly below the 310px HUD
-    expect(Math.abs(moonProj.screenX - width * 0.5)).toBeLessThan(20);
+    // Sightline midpoint is horizontally centered near 195px (never shoved right of 250px),
+    // both endpoints sit cleanly below the 310px HUD, and horizontal spread makes elevation readable
+    const midpointX = (originProj.screenX + moonProj.screenX) * 0.5;
+    expect(Math.abs(midpointX - width * 0.5)).toBeLessThan(20);
+    expect(Math.abs(moonProj.screenX - originProj.screenX)).toBeGreaterThan(40);
     expect(moonProj.screenY).toBeGreaterThan(controlsSafeTopPx + 20);
+    expect(originProj.screenY).toBeGreaterThan(controlsSafeTopPx + 20);
   });
 
   it('shifts the framed sightline to the right of the top-left HUD panel on landscape viewports', () => {
@@ -559,6 +725,32 @@ describe('computeMoonFramingCamera', () => {
     expect(originProj.screenX).toBeLessThan(width - 20);
     expect(originProj.screenY).toBeGreaterThan(controlsSafeTopPx + 10);
     expect(originProj.screenY).toBeLessThan(height - 20);
+  });
+
+  it('C9: preserves side-profile bearing continuity across moonrise/moonset without an abrupt spin', () => {
+    const below = computeMoonFramingCamera({
+      observerLat: WEST_HEMPSTEAD_LAT,
+      observerLng: WEST_HEMPSTEAD_LNG,
+      altitudeDeg: -0.5,
+      azimuthDeg: 110,
+      viewportWidth: 1000,
+      viewportHeight: 600,
+      controlsSafeLeftPx: 0,
+      controlsSafeTopPx: 0,
+    });
+    const above = computeMoonFramingCamera({
+      observerLat: WEST_HEMPSTEAD_LAT,
+      observerLng: WEST_HEMPSTEAD_LNG,
+      altitudeDeg: 0.5,
+      azimuthDeg: 110,
+      viewportWidth: 1000,
+      viewportHeight: 600,
+      controlsSafeLeftPx: 0,
+      controlsSafeTopPx: 0,
+    });
+
+    expect(below.bearing).toBeCloseTo((110 + PREFERRED_SIDE_BEARING_OFFSET_DEG) % 360, 5);
+    expect(above.bearing).toBeCloseTo(below.bearing, 5);
   });
 });
 
@@ -715,20 +907,11 @@ describe('building-occlusion-free initial spot framing', () => {
     ];
   }
 
-  it('re-angles the camera around a tall building behind the initial spot while keeping both spot and moon clearly visible', () => {
-    // Moon is due South (180°, alt 25°), so default camera sits due North of the initial spot.
-    // Place a tall 50m tower 12m North of the initial spot, directly blocking the default camera sightline!
-    const blockingTower = makeBoxBuilding(-25, 25, 10, 35, 50);
-    const isOccluded = createCameraOcclusionChecker({
-      observerLat: WEST_HEMPSTEAD_LAT,
-      observerLng: WEST_HEMPSTEAD_LNG,
-      buildings: [blockingTower],
-    });
-
+  it('C8 + C1: re-angles around a tall building blocking the primary side-profile camera by mirroring to the opposite side profile while keeping spot and moon clearly visible', () => {
     const width = 1280;
     const height = 800;
 
-    // Confirm the unadjusted baseline camera IS occluded by the tower
+    // First compute the unoccluded preferred side-profile camera for a due-South moon (180°, alt 25°)
     const baseline = computeMoonFramingCamera({
       observerLat: WEST_HEMPSTEAD_LAT,
       observerLng: WEST_HEMPSTEAD_LNG,
@@ -745,9 +928,25 @@ describe('building-occlusion-free initial spot framing', () => {
       lat: WEST_HEMPSTEAD_LAT,
       viewportHeight: height,
     });
+
+    // Place a tall 60m tower directly between the baseline camera and the observer at 25m distance
+    const dirLen = Math.hypot(baselineCam.cameraPosEnu[0], baselineCam.cameraPosEnu[1]);
+    const ux = baselineCam.cameraPosEnu[0] / dirLen;
+    const uy = baselineCam.cameraPosEnu[1] / dirLen;
+    const cx = ux * 25;
+    const cy = uy * 25;
+    const blockingTower = makeBoxBuilding(cx - 18, cx + 18, cy - 18, cy + 18, 60);
+    const isOccluded = createCameraOcclusionChecker({
+      observerLat: WEST_HEMPSTEAD_LAT,
+      observerLng: WEST_HEMPSTEAD_LNG,
+      buildings: [blockingTower],
+    });
+
+    // Confirm the unadjusted baseline camera IS occluded by the tower
     expect(isOccluded(baselineCam.cameraPosEnu)).toBe(true);
 
-    // With occlusion avoidance enabled, the chosen camera is NOT occluded AND keeps spot + moon in view
+    // With occlusion avoidance enabled, the solver mirrors to the opposite side profile (-68°),
+    // preserving vertical-angle clarity without occlusion!
     const framed = computeMoonFramingCamera({
       observerLat: WEST_HEMPSTEAD_LAT,
       observerLng: WEST_HEMPSTEAD_LNG,
@@ -769,6 +968,7 @@ describe('building-occlusion-free initial spot framing', () => {
 
     expect(isOccluded(framedCam.cameraPosEnu)).toBe(false);
     expect(framed.pitch).toBeGreaterThanOrEqual(MIN_3D_PITCH_DEG);
+    expect(framed.bearing).toBeCloseTo((180 - PREFERRED_SIDE_BEARING_OFFSET_DEG + 360) % 360, 0);
 
     const originProj = projectEnuPointToViewport({
       pointEnu: [0, 0, 0],
@@ -980,13 +1180,34 @@ describe('building-occlusion-free initial spot framing', () => {
     expect(framed.pitch).toBeGreaterThanOrEqual(MIN_3D_PITCH_DEG);
   });
 
-  it('also clears building occlusion when the moon is below the horizon while keeping oblique 3D pitch', () => {
-    const blockingTower = makeBoxBuilding(-25, 25, 10, 35, 50);
+  it('C8 + C9: also clears building occlusion when the moon is below the horizon while keeping oblique 3D pitch', () => {
+    const baseline = computeMoonFramingCamera({
+      observerLat: WEST_HEMPSTEAD_LAT,
+      observerLng: WEST_HEMPSTEAD_LNG,
+      altitudeDeg: -10,
+      azimuthDeg: 180,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+    });
+    const baselineCam = computeCameraGeometryEnu({
+      centerEnu: toCenterEnu(baseline.centerLat, baseline.centerLng),
+      bearingDeg: baseline.bearing,
+      pitchDeg: baseline.pitch,
+      zoom: baseline.zoom,
+      lat: WEST_HEMPSTEAD_LAT,
+      viewportHeight: 800,
+    });
+    const dirLen = Math.hypot(baselineCam.cameraPosEnu[0], baselineCam.cameraPosEnu[1]);
+    const cx = (baselineCam.cameraPosEnu[0] / dirLen) * 25;
+    const cy = (baselineCam.cameraPosEnu[1] / dirLen) * 25;
+    const blockingTower = makeBoxBuilding(cx - 18, cx + 18, cy - 18, cy + 18, 60);
     const isOccluded = createCameraOcclusionChecker({
       observerLat: WEST_HEMPSTEAD_LAT,
       observerLng: WEST_HEMPSTEAD_LNG,
       buildings: [blockingTower],
     });
+
+    expect(isOccluded(baselineCam.cameraPosEnu)).toBe(true);
 
     const framed = computeMoonFramingCamera({
       observerLat: WEST_HEMPSTEAD_LAT,
