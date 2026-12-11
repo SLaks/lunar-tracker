@@ -24,53 +24,64 @@ export interface VisibilityWorkerResponse {
   closestBuilding: ClosestBuildingResult | null;
 }
 
-let cachedClosestKey = '';
-let cachedClosestBuilding: ClosestBuildingResult | null = null;
+export function createVisibilityWorkerProcessor(): (
+  request: VisibilityWorkerRequest
+) => VisibilityWorkerResponse {
+  let cachedClosestKey = '';
+  let cachedClosestBuilding: ClosestBuildingResult | null = null;
 
-self.onmessage = (event: MessageEvent<VisibilityWorkerRequest>) => {
-  const {
-    jobId,
-    observerLat,
-    observerLng,
-    moonAltitudeDeg,
-    moonAzimuthDeg,
-    buildings,
-    streets,
-    obstaclesSignature,
-  } = event.data;
-
-  const analysis = analyzeMoonVisibility({
-    observerLat,
-    observerLng,
-    moonAltitudeDeg,
-    moonAzimuthDeg,
-    buildings,
-    streets,
-  });
-
-  // Reuse cached closest building when only the time/moon angle changed at the same spot & obstacles
-  const closestKey = obstaclesSignature
-    ? `${observerLat.toFixed(6)}:${observerLng.toFixed(6)}:${obstaclesSignature}`
-    : '';
-  let closestBuilding: ClosestBuildingResult | null;
-  if (closestKey && closestKey === cachedClosestKey) {
-    closestBuilding = cachedClosestBuilding;
-  } else {
-    closestBuilding = findClosestBuilding({
+  return (request: VisibilityWorkerRequest): VisibilityWorkerResponse => {
+    const {
+      jobId,
       observerLat,
       observerLng,
+      moonAltitudeDeg,
+      moonAzimuthDeg,
       buildings,
-      outsetMeters: 0.15,
+      streets,
+      obstaclesSignature,
+    } = request;
+
+    const analysis = analyzeMoonVisibility({
+      observerLat,
+      observerLng,
+      moonAltitudeDeg,
+      moonAzimuthDeg,
+      buildings,
+      streets,
     });
-    cachedClosestKey = closestKey;
-    cachedClosestBuilding = closestBuilding;
-  }
 
-  const response: VisibilityWorkerResponse = {
-    jobId,
-    analysis,
-    closestBuilding,
+    // Reuse cached closest building when only the time/moon angle changed at the same spot & obstacles
+    const closestKey = obstaclesSignature
+      ? `${observerLat.toFixed(6)}:${observerLng.toFixed(6)}:${obstaclesSignature}`
+      : '';
+    let closestBuilding: ClosestBuildingResult | null;
+    if (closestKey && closestKey === cachedClosestKey) {
+      closestBuilding = cachedClosestBuilding;
+    } else {
+      closestBuilding = findClosestBuilding({
+        observerLat,
+        observerLng,
+        buildings,
+        outsetMeters: 0.15,
+      });
+      cachedClosestKey = closestKey;
+      cachedClosestBuilding = closestBuilding;
+    }
+
+    return {
+      jobId,
+      analysis,
+      closestBuilding,
+    };
   };
+}
 
-  self.postMessage(response);
-};
+const handleVisibilityRequest = createVisibilityWorkerProcessor();
+
+if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+  self.onmessage = (event: MessageEvent<VisibilityWorkerRequest>) => {
+    self.postMessage(handleVisibilityRequest(event.data));
+  };
+}
+

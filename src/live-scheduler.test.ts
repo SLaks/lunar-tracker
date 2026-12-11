@@ -209,4 +209,137 @@ describe('angularDistanceDeg, shouldRecomputeVisibility & shouldAutoReframeOnLiv
       })
     ).toBe(true);
   });
+
+  it('covers numeric timestamp edges, exact -2° slowdown boundary, 5-minute wall-clock alignment, and resume edge cases', () => {
+    // Epoch 0 and pre-1970 timestamps are valid overrides; ±Infinity and out-of-range ms are not
+    expect(hasTimeOverride(0)).toBe(true);
+    expect(hasTimeOverride(-86_400_000)).toBe(true);
+    expect(hasTimeOverride(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(hasTimeOverride(Number.NEGATIVE_INFINITY)).toBe(false);
+    expect(hasTimeOverride(1e20)).toBe(false);
+
+    // Non-finite base intervals disable scheduling
+    expect(computeEffectiveLiveIntervalMs({ baseIntervalMs: Number.NaN, altitudeDeg: 10 })).toBeNull();
+    expect(
+      computeEffectiveLiveIntervalMs({ baseIntervalMs: Number.POSITIVE_INFINITY, altitudeDeg: 10 })
+    ).toBeNull();
+
+    // Exact boundary -2° stays on base cadence; -2.01° slows to 5 min; larger custom base > 5m is preserved
+    expect(computeEffectiveLiveIntervalMs({ baseIntervalMs: 60_000, altitudeDeg: -2 })).toBe(60_000);
+    expect(computeEffectiveLiveIntervalMs({ baseIntervalMs: 60_000, altitudeDeg: -2.01 })).toBe(
+      BELOW_HORIZON_REFRESH_INTERVAL_MS
+    );
+    expect(computeEffectiveLiveIntervalMs({ baseIntervalMs: 10 * 60_000, altitudeDeg: -25 })).toBe(
+      10 * 60_000
+    );
+    expect(computeEffectiveLiveIntervalMs({ baseIntervalMs: 60_000, altitudeDeg: null })).toBe(60_000);
+
+    // Exact minute boundary waits a full interval; omitted nowMs returns effectiveMs directly
+    expect(
+      computeNextLiveRefreshDelayMs({
+        baseIntervalMs: 60_000,
+        altitudeDeg: 20,
+        nowMs: Date.UTC(2026, 11, 7, 12, 0, 0),
+      })
+    ).toBe(60_000);
+    expect(computeNextLiveRefreshDelayMs({ baseIntervalMs: 60_000, altitudeDeg: 20 })).toBe(60_000);
+
+    // Deeply below horizon aligns to 5-minute wall-clock boundaries (12:02:00 -> 3 min remaining)
+    expect(
+      computeNextLiveRefreshDelayMs({
+        baseIntervalMs: 60_000,
+        altitudeDeg: -20,
+        nowMs: Date.UTC(2026, 11, 7, 12, 2, 0),
+      })
+    ).toBe(3 * 60_000);
+
+    // shouldRefreshOnResume edge cases: disabled interval, uninitialized lastUpdateMs, exact boundary, clock skew
+    expect(
+      shouldRefreshOnResume({
+        lastUpdateMs: 1000,
+        nowMs: 999_999,
+        baseIntervalMs: 0,
+        altitudeDeg: 10,
+      })
+    ).toBe(false);
+    expect(
+      shouldRefreshOnResume({
+        lastUpdateMs: 0,
+        nowMs: 1000,
+        baseIntervalMs: 60_000,
+        altitudeDeg: 10,
+      })
+    ).toBe(true);
+    expect(
+      shouldRefreshOnResume({
+        lastUpdateMs: Number.NaN,
+        nowMs: 1000,
+        baseIntervalMs: 60_000,
+        altitudeDeg: 10,
+      })
+    ).toBe(true);
+    expect(
+      shouldRefreshOnResume({
+        lastUpdateMs: 100_000,
+        nowMs: 160_000,
+        baseIntervalMs: 60_000,
+        altitudeDeg: 10,
+      })
+    ).toBe(true);
+    expect(
+      shouldRefreshOnResume({
+        lastUpdateMs: 200_000,
+        nowMs: 150_000, // backward clock skew
+        baseIntervalMs: 60_000,
+        altitudeDeg: 10,
+      })
+    ).toBe(false);
+  });
+
+  it('handles spherical angular edge cases, moonset crossings, and high-altitude azimuth compression', () => {
+    expect(angularDistanceDeg(30, 120, 30, 120)).toBeCloseTo(0, 6);
+    expect(angularDistanceDeg(0, 0, 0, 180)).toBeCloseTo(180, 5);
+    expect(angularDistanceDeg(90, 0, 0, 225)).toBeCloseTo(90, 5);
+    expect(angularDistanceDeg(90, 10, 90, 190)).toBeCloseTo(0, 5);
+
+    // Moonset (+0.02° -> -0.02°) triggers both visibility recompute and auto-reframe
+    expect(
+      shouldRecomputeVisibility({
+        lastAltDeg: 0.02,
+        lastAziDeg: 270,
+        currentAltDeg: -0.02,
+        currentAziDeg: 270,
+      })
+    ).toBe(true);
+    expect(
+      shouldAutoReframeOnLiveTick({
+        lastFramedAltDeg: 0.1,
+        lastFramedAziDeg: 270,
+        currentAltDeg: -0.1,
+        currentAziDeg: 270,
+      })
+    ).toBe(true);
+
+    // Near zenith (89° alt), a 1° azimuth shift is only ~0.017° on the sky sphere -> below 0.05° deadband
+    expect(
+      shouldRecomputeVisibility({
+        lastAltDeg: 89,
+        lastAziDeg: 100,
+        currentAltDeg: 89,
+        currentAziDeg: 101,
+      })
+    ).toBe(false);
+
+    // Custom threshold override
+    expect(
+      shouldAutoReframeOnLiveTick({
+        lastFramedAltDeg: 25,
+        lastFramedAziDeg: 120,
+        currentAltDeg: 26.2,
+        currentAziDeg: 120,
+        thresholdDeg: 1.0,
+      })
+    ).toBe(true);
+  });
 });
+

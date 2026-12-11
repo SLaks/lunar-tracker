@@ -5,18 +5,23 @@ import {
   calculateMoonAndSunState,
   computeCameraAdjustedMoonAppearance,
   computeCameraGeometryEnu,
+  computeClearMoonRadiusMeters,
   computeEffectiveMoonDistanceMeters,
+  computeIlluminationPct,
   computeMoonFramingCamera,
   computeSafeViewportRegion,
   computeScaleForZoom,
   formatLocalDate,
   formatLocalTime,
+  formatLunarStatusText,
+  getMetersPerPixel,
   MIN_3D_PITCH_DEG,
   MIN_SIDE_PROFILE_OFFSET_DEG,
   parseCoordinatesFromText,
   parseLocalDateTime,
   PREFERRED_SIDE_BEARING_OFFSET_DEG,
   projectEnuPointToViewport,
+  resolveDateInput,
   shiftLocalDateTime,
   Vec3,
 } from './lunar';
@@ -1231,6 +1236,458 @@ describe('building-occlusion-free initial spot framing', () => {
     expect(isOccluded(framedCam.cameraPosEnu)).toBe(false);
     expect(framed.pitch).toBeGreaterThanOrEqual(MIN_3D_PITCH_DEG);
   });
+
+  it('steps outward to secondary side-profile angles (±55°/±80°) rather than head-on when both ±68° cameras are occluded', () => {
+    const width = 1280;
+    const height = 800;
+    const az = 180;
+    const alt = 30;
+
+    // Place towers along both +68° and -68° camera lines of sight
+    const towers: BuildingPrismLngLat[] = [];
+    for (const offset of [PREFERRED_SIDE_BEARING_OFFSET_DEG, -PREFERRED_SIDE_BEARING_OFFSET_DEG]) {
+      const b = (az + offset + 360) % 360;
+      const cam = computeCameraGeometryEnu({
+        centerEnu: [0, 0, 0],
+        bearingDeg: b,
+        pitchDeg: 72,
+        zoom: 17.5,
+        lat: WEST_HEMPSTEAD_LAT,
+        viewportHeight: height,
+      });
+      const len = Math.hypot(cam.cameraPosEnu[0], cam.cameraPosEnu[1]);
+      const cx = (cam.cameraPosEnu[0] / len) * 28;
+      const cy = (cam.cameraPosEnu[1] / len) * 28;
+      towers.push(makeBoxBuilding(cx - 10, cx + 10, cy - 10, cy + 10, 65));
+    }
+
+    const isOccluded = createCameraOcclusionChecker({
+      observerLat: WEST_HEMPSTEAD_LAT,
+      observerLng: WEST_HEMPSTEAD_LNG,
+      buildings: towers,
+    });
+
+    const framed = computeMoonFramingCamera({
+      observerLat: WEST_HEMPSTEAD_LAT,
+      observerLng: WEST_HEMPSTEAD_LNG,
+      altitudeDeg: alt,
+      azimuthDeg: az,
+      viewportWidth: width,
+      viewportHeight: height,
+      isCameraOccluded: isOccluded,
+    });
+
+    const cam = computeCameraGeometryEnu({
+      centerEnu: toCenterEnu(framed.centerLat, framed.centerLng),
+      bearingDeg: framed.bearing,
+      pitchDeg: framed.pitch,
+      zoom: framed.zoom,
+      lat: WEST_HEMPSTEAD_LAT,
+      viewportHeight: height,
+    });
+    const offAz = Math.abs((((framed.bearing - az) % 360) + 540) % 360 - 180);
+
+    expect(isOccluded(cam.cameraPosEnu)).toBe(false);
+    expect(framed.pitch).toBeGreaterThanOrEqual(MIN_3D_PITCH_DEG);
+    // Should step to a clear side-profile bearing (not collapse to head-on 0°)
+    expect(offAz).toBeGreaterThanOrEqual(MIN_SIDE_PROFILE_OFFSET_DEG);
+  });
 });
 
+describe('additional lunar utility, projection, framing, and coordinate corner cases', () => {
+  it('formatLunarStatusText returns accurate labels for all visibility states', () => {
+    expect(
+      formatLunarStatusText({ isBelowHorizon: true, isObstructed: true, unobstructedCellCount: 5 })
+    ).toBe('Moon is below horizon');
+    expect(
+      formatLunarStatusText({ isBelowHorizon: false, isObstructed: false, unobstructedCellCount: 0 })
+    ).toBe('Moon is above horizon (clear view)');
+    expect(
+      formatLunarStatusText({ isBelowHorizon: false, isObstructed: true, unobstructedCellCount: 12 })
+    ).toBe('Blocked by building — clear area highlighted');
+    expect(
+      formatLunarStatusText({ isBelowHorizon: false, isObstructed: true, unobstructedCellCount: 0 })
+    ).toBe('Blocked by building (no nearby clear area)');
+  });
+
+  it('resolveDateInput handles Date, ISO strings, epoch ms (including 0), and invalid/missing values', () => {
+    const fixed = new Date('2026-11-15T22:00:00Z');
+    expect(resolveDateInput(fixed)).toBe(fixed);
+    expect(resolveDateInput('2026-11-15T22:00:00Z').getTime()).toBe(fixed.getTime());
+    expect(resolveDateInput(0).getTime()).toBe(0);
+    expect(resolveDateInput(fixed.getTime()).getTime()).toBe(fixed.getTime());
+
+    const before = Date.now();
+    const fallbackNull = resolveDateInput(null);
+    const fallbackInvalidDate = resolveDateInput(new Date('invalid'));
+    const fallbackBadStr = resolveDateInput('   ');
+    const fallbackNan = resolveDateInput(Number.NaN);
+    const fallbackInf = resolveDateInput(Number.POSITIVE_INFINITY);
+    const after = Date.now();
+
+    for (const d of [fallbackNull, fallbackInvalidDate, fallbackBadStr, fallbackNan, fallbackInf]) {
+      expect(d.getTime()).toBeGreaterThanOrEqual(before - 5);
+      expect(d.getTime()).toBeLessThanOrEqual(after + 5);
+    }
+  });
+
+  it('computeIlluminationPct spans 0% (eclipse/new), ~50% (quarter), and 100% (full) accurately', () => {
+    const eclipseState = calculateMoonAndSunState({
+      date: new Date('2024-04-08T18:42:00Z'),
+      lat: 32.7767,
+      lng: -96.797,
+      zoom: 14,
+    });
+    expect(computeIlluminationPct(eclipseState)).toBe(0);
+
+    // Synthetic exact full moon (sun opposite moon: light travels along moon ray)
+    const [mE, mN, mU] = azimuthAltitudeToEnu(180, 45, 1);
+    const fullPct = computeIlluminationPct({
+      ...eclipseState,
+      azimuthDeg: 180,
+      altitudeDeg: 45,
+      sunLightDirection: [mE, mN, mU],
+    });
+    expect(fullPct).toBe(100);
+
+    // Synthetic exact quarter moon (sun perpendicular to moon)
+    const [qE, qN, qU] = azimuthAltitudeToEnu(90, 0, 1);
+    const quarterPct = computeIlluminationPct({
+      ...eclipseState,
+      azimuthDeg: 180,
+      altitudeDeg: 0,
+      sunLightDirection: [-qE, -qN, -qU],
+    });
+    expect(quarterPct).toBe(50);
+  });
+
+  it('handles local date/time edge cases including leap days, seconds, combined deltas, and fallbackNow', () => {
+    expect(formatLocalDate(new Date(2026, 0, 5, 0, 7))).toBe('2026-01-05');
+    expect(formatLocalTime(new Date(2026, 0, 5, 0, 7))).toBe('00:07');
+
+    // Accepts HH:MM:SS time strings and rejects incomplete/NaN parts
+    const withSeconds = parseLocalDateTime('2024-02-29', '09:30:45');
+    expect(withSeconds).not.toBeNull();
+    expect(withSeconds!.getDate()).toBe(29);
+    expect(parseLocalDateTime('2026-11', '09:00')).toBeNull();
+    expect(parseLocalDateTime('2026-11-15', '09')).toBeNull();
+    expect(parseLocalDateTime('2026-ab-15', '09:00')).toBeNull();
+
+    // Leap year rollover + combined days & hours + fallbackNow
+    expect(shiftLocalDateTime('2024-02-28', '23:30', { days: 1, hours: 1 })).toEqual({
+      date: '2024-03-01',
+      time: '00:30',
+    });
+    expect(shiftLocalDateTime('2024-03-01', '12:00', { days: -1 })).toEqual({
+      date: '2024-02-29',
+      time: '12:00',
+    });
+    expect(shiftLocalDateTime('2026-06-10', '14:20', {})).toEqual({
+      date: '2026-06-10',
+      time: '14:20',
+    });
+    const fallback = new Date(2026, 5, 1, 10, 0);
+    expect(shiftLocalDateTime('bad-date', 'bad-time', { hours: 2 }, fallback)).toEqual({
+      date: '2026-06-01',
+      time: '12:00',
+    });
+  });
+
+  it('parseCoordinatesFromText handles en-dashes, boundaries, leading decimals, cardinals, word boundaries, and invalid URLs', () => {
+    // En-dash & explicit plus signs & leading decimals
+    expect(parseCoordinatesFromText('40.7128, –74.0060')).toEqual({
+      latitude: 40.7128,
+      longitude: -74.006,
+    });
+    expect(parseCoordinatesFromText('+37.42, +122.08')).toEqual({
+      latitude: 37.42,
+      longitude: 122.08,
+    });
+    expect(parseCoordinatesFromText('.5, -.25')).toEqual({
+      latitude: 0.5,
+      longitude: -0.25,
+    });
+
+    // Exact globe boundaries are valid; just past boundaries are rejected
+    expect(parseCoordinatesFromText('90, 180')).toEqual({ latitude: 90, longitude: 180 });
+    expect(parseCoordinatesFromText('-90, -180')).toEqual({ latitude: -90, longitude: -180 });
+    expect(parseCoordinatesFromText('0, 0')).toEqual({ latitude: 0, longitude: 0 });
+    expect(parseCoordinatesFromText('90.0001, 0')).toBeNull();
+    expect(parseCoordinatesFromText('0, 180.0001')).toBeNull();
+
+    // Lowercase cardinals & cardinal sign overrides & word-boundary safety ("near" shouldn't match N)
+    expect(parseCoordinatesFromText('37.42n, 122.08w')).toEqual({
+      latitude: 37.42,
+      longitude: -122.08,
+    });
+    expect(parseCoordinatesFromText('-33.86° S, -151.20° E')).toEqual({
+      latitude: -33.86,
+      longitude: 151.2,
+    });
+    expect(parseCoordinatesFromText('40.7near -73.9west')).toEqual({
+      latitude: 40.7,
+      longitude: -73.9,
+    });
+
+    // Mixed decimal + integer and skipping leading out-of-range numbers
+    expect(parseCoordinatesFromText('37.42, -122')).toEqual({ latitude: 37.42, longitude: -122 });
+    expect(parseCoordinatesFromText('Year 2026 code 120.5 coords 37.42 -122.08')).toEqual({
+      latitude: 37.42,
+      longitude: -122.08,
+    });
+
+    // Invalid @lat,lng falls through to valid query params; Apple Maps ?ll= works
+    expect(
+      parseCoordinatesFromText('https://example.com/@99.0,250.0?ll=35.6895,139.6917')
+    ).toEqual({
+      latitude: 35.6895,
+      longitude: 139.6917,
+    });
+
+    // Whitespace / non-string guard
+    expect(parseCoordinatesFromText('   ')).toBeNull();
+    expect(parseCoordinatesFromText(null as unknown as string)).toBeNull();
+  });
+
+  it('getMetersPerPixel scales by cos(lat) and zoom and clamps safely at the poles', () => {
+    const eqZ0 = getMetersPerPixel(0, 0);
+    expect(eqZ0).toBeCloseTo(40075000 / 512, 2);
+    expect(getMetersPerPixel(0, 1)).toBeCloseTo(eqZ0 / 2, 4);
+    expect(getMetersPerPixel(60, 10)).toBeCloseTo(getMetersPerPixel(0, 10) * 0.5, 4);
+
+    // At the exact poles (cos(90°) = 0), cosLat clamps to 0.05 so mpp stays strictly positive
+    const poleMpp = getMetersPerPixel(90, 15);
+    expect(poleMpp).toBeGreaterThan(0);
+    expect(poleMpp).toBeCloseTo(getMetersPerPixel(0, 15) * 0.05, 5);
+  });
+
+  it('computeCameraGeometryEnu and projectEnuPointToViewport produce an orthonormal camera frame and accurate projections', () => {
+    const geom = computeCameraGeometryEnu({
+      centerEnu: [10, -20, 0],
+      bearingDeg: 135,
+      pitchDeg: 60,
+      zoom: 17,
+      lat: WEST_HEMPSTEAD_LAT,
+      viewportHeight: 100, // clamped to 200
+    });
+
+    const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const len = (a: Vec3) => Math.hypot(a[0], a[1], a[2]);
+    expect(len(geom.rightDir)).toBeCloseTo(1, 6);
+    expect(len(geom.upDir)).toBeCloseTo(1, 6);
+    expect(len(geom.lookDir)).toBeCloseTo(1, 6);
+    expect(dot(geom.rightDir, geom.upDir)).toBeCloseTo(0, 6);
+    expect(dot(geom.rightDir, geom.lookDir)).toBeCloseTo(0, 6);
+    expect(dot(geom.upDir, geom.lookDir)).toBeCloseTo(0, 6);
+    expect(
+      Math.hypot(
+        10 - geom.cameraPosEnu[0],
+        -20 - geom.cameraPosEnu[1],
+        0 - geom.cameraPosEnu[2]
+      )
+    ).toBeCloseTo(geom.cameraToCenterMeters, 4);
+
+    // Center point projects to exact viewport center (ndc = 0, 0)
+    const centerProj = projectEnuPointToViewport({
+      pointEnu: [10, -20, 0],
+      centerEnu: [10, -20, 0],
+      bearingDeg: 0,
+      pitchDeg: 60,
+      zoom: 17,
+      lat: WEST_HEMPSTEAD_LAT,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    expect(centerProj.inFront).toBe(true);
+    expect(centerProj.screenX).toBeCloseTo(400, 5);
+    expect(centerProj.screenY).toBeCloseTo(300, 5);
+    expect(centerProj.ndcX).toBeCloseTo(0, 5);
+    expect(centerProj.ndcY).toBeCloseTo(0, 5);
+
+    // Point behind the camera returns inFront: false and NaN screen coords
+    const behindProj = projectEnuPointToViewport({
+      pointEnu: [0, -10000, 10000],
+      centerEnu: [0, 0, 0],
+      bearingDeg: 0,
+      pitchDeg: 60,
+      zoom: 17,
+      lat: WEST_HEMPSTEAD_LAT,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    expect(behindProj.inFront).toBe(false);
+    expect(Number.isNaN(behindProj.screenX)).toBe(true);
+    expect(Number.isNaN(behindProj.screenY)).toBe(true);
+  });
+
+  it('computeSafeViewportRegion covers landscape, portrait, cramped-HUD fallback, and minimum dimension clamping', () => {
+    // Landscape: uses open space to the right of HUD
+    const land = computeSafeViewportRegion({
+      viewportWidth: 1200,
+      viewportHeight: 700,
+      controlsSafeLeftPx: 280,
+      controlsSafeTopPx: 310,
+    });
+    expect(land.hudAvoidanceActive).toBe(true);
+    expect(land.minX).toBe(292);
+    expect(land.centerX).toBe(600); // roomy landscape keeps true horizontal center
+
+    // Compact landscape: right band fits >=260px, centerX shifts right of viewport center
+    const compactLand = computeSafeViewportRegion({
+      viewportWidth: 640,
+      viewportHeight: 500,
+      controlsSafeLeftPx: 280,
+      controlsSafeTopPx: 310,
+    });
+    expect(compactLand.hudAvoidanceActive).toBe(true);
+    expect(compactLand.centerX).toBeGreaterThan(320);
+
+    // Portrait: uses full-width band below HUD
+    const port = computeSafeViewportRegion({
+      viewportWidth: 390,
+      viewportHeight: 800,
+      controlsSafeLeftPx: 250,
+      controlsSafeTopPx: 310,
+    });
+    expect(port.hudAvoidanceActive).toBe(true);
+    expect(port.minY).toBe(322);
+    expect(port.centerX).toBe(195);
+
+    // Cramped tiny viewport where neither right nor below fits -> disables HUD avoidance cleanly
+    const cramped = computeSafeViewportRegion({
+      viewportWidth: 180, // clamped to 240
+      viewportHeight: 200, // clamped to 240
+      controlsSafeLeftPx: 220,
+      controlsSafeTopPx: 200,
+    });
+    expect(cramped.hudAvoidanceActive).toBe(false);
+    expect(cramped.usableWidth).toBe(240 - 32);
+    expect(cramped.usableHeight).toBe(240 - 32);
+  });
+
+  it('computeClearMoonRadiusMeters and computeEffectiveMoonDistanceMeters handle invalid/boundary inputs safely', () => {
+    expect(
+      computeClearMoonRadiusMeters({
+        depthMeters: 0,
+        viewportWidth: 800,
+        viewportHeight: 600,
+        baseMoonRadiusMeters: 6,
+      })
+    ).toBe(6);
+    expect(
+      computeClearMoonRadiusMeters({
+        depthMeters: Number.NaN,
+        viewportWidth: 800,
+        viewportHeight: 600,
+        baseMoonRadiusMeters: 6,
+      })
+    ).toBe(6);
+
+    const nearR = computeClearMoonRadiusMeters({
+      depthMeters: 150,
+      viewportWidth: 1000,
+      viewportHeight: 700,
+      baseMoonRadiusMeters: 6,
+    });
+    const farR = computeClearMoonRadiusMeters({
+      depthMeters: 300,
+      viewportWidth: 1000,
+      viewportHeight: 700,
+      baseMoonRadiusMeters: 6,
+    });
+    expect(farR).toBeGreaterThan(nearR);
+
+    // Below horizon returns exact base distance from computeScaleForZoom
+    expect(
+      computeEffectiveMoonDistanceMeters({
+        lat: WEST_HEMPSTEAD_LAT,
+        zoom: 17.5,
+        altitudeDeg: -5,
+        viewportHeight: 600,
+      })
+    ).toBe(computeScaleForZoom(17.5).visualDistanceMeters);
+
+    // Exact zenith stays finite and >= 15m
+    const zenithDist = computeEffectiveMoonDistanceMeters({
+      lat: WEST_HEMPSTEAD_LAT,
+      zoom: 17.5,
+      altitudeDeg: 90,
+      azimuthDeg: 180,
+      bearingDeg: 248,
+      viewportWidth: 400,
+      viewportHeight: 400,
+      pitchDeg: 60,
+    });
+    expect(Number.isFinite(zenithDist)).toBe(true);
+    expect(zenithDist).toBeGreaterThanOrEqual(15);
+  });
+
+  it('computeMoonFramingCamera handles Southern Hemisphere, high latitude, zenith, horizon=0, wrapped azimuths, and tiny viewports', () => {
+    const locations = [
+      { lat: -33.8688, lng: 151.2093 }, // Sydney
+      { lat: 64.1466, lng: -21.9426 },  // Reykjavik
+      { lat: 0, lng: 179.99 },          // Equator / Antimeridian
+    ];
+
+    for (const loc of locations) {
+      for (const alt of [0, 0.2, 45, 90]) {
+        for (const az of [-45, 405]) {
+          const framing = computeMoonFramingCamera({
+            observerLat: loc.lat,
+            observerLng: loc.lng,
+            altitudeDeg: alt,
+            azimuthDeg: az,
+            viewportWidth: 240,
+            viewportHeight: 240,
+            controlsSafeLeftPx: 0,
+            controlsSafeTopPx: 0,
+          });
+          expect(Number.isFinite(framing.centerLat)).toBe(true);
+          expect(Number.isFinite(framing.centerLng)).toBe(true);
+          expect(framing.bearing).toBeGreaterThanOrEqual(0);
+          expect(framing.bearing).toBeLessThan(360);
+          expect(framing.pitch).toBeGreaterThanOrEqual(MIN_3D_PITCH_DEG);
+          expect(framing.visualDistanceMeters).toBeGreaterThan(0);
+          expect(framing.moonRadiusMeters).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+
+  it('computeCameraAdjustedMoonAppearance handles new moon, quarter moon, exact zenith, and degenerate vectors', () => {
+    const moonPosEnu = azimuthAltitudeToEnu(180, 90, 120);
+    // Exact zenith moon (tests fallbackAzimuthDeg in buildSkyAlignedBasis) + new moon (sun aligned with moon)
+    const zenithNew = computeCameraAdjustedMoonAppearance({
+      moonAzimuthDeg: 180,
+      moonAltitudeDeg: 90,
+      sunDirectionEnu: [0, 0, 1],
+      cameraPosEnu: [0, -100, 120],
+      moonPosEnu,
+    });
+    expect(zenithNew.illuminationFraction).toBeCloseTo(0, 3);
+    expect(zenithNew.sunLightIntensity).toBe(4.2);
+    expect(zenithNew.moonTransformMatrix.every(Number.isFinite)).toBe(true);
+
+    // Quarter moon (sun 90° from moon)
+    const quarter = computeCameraAdjustedMoonAppearance({
+      moonAzimuthDeg: 180,
+      moonAltitudeDeg: 30,
+      sunDirectionEnu: azimuthAltitudeToEnu(90, 0, 1),
+      cameraPosEnu: [50, -50, 100],
+      moonPosEnu: azimuthAltitudeToEnu(180, 30, 120),
+    });
+    expect(quarter.illuminationFraction).toBeCloseTo(0.5, 2);
+
+    // Degenerate zero-length vectors stay finite
+    const degen = computeCameraAdjustedMoonAppearance({
+      moonAzimuthDeg: 0,
+      moonAltitudeDeg: 45,
+      sunDirectionEnu: [0, 0, 0],
+      cameraPosEnu: [10, 10, 10],
+      moonPosEnu: [10, 10, 10],
+    });
+    expect(degen.sunLightDirection.every(Number.isFinite)).toBe(true);
+    expect(degen.moonTransformMatrix.every(Number.isFinite)).toBe(true);
+  });
+});
 

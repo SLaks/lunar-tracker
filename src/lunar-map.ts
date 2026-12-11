@@ -14,9 +14,12 @@ import {
   computeCameraGeometryEnu,
   computeClearMoonRadiusMeters,
   computeEffectiveMoonDistanceMeters,
+  computeIlluminationPct,
   computeMoonFramingCamera,
   computeScaleForZoom,
+  formatLunarStatusText,
   MoonAndSunState,
+  resolveDateInput,
   Vec3,
 } from './lunar';
 import {
@@ -66,51 +69,7 @@ export interface LunarMapStatus {
   ready: boolean;
 }
 
-export function formatLunarStatusText(params: {
-  isBelowHorizon: boolean;
-  isObstructed: boolean;
-  unobstructedCellCount: number;
-}): string {
-  if (params.isBelowHorizon) {
-    return 'Moon is below horizon';
-  }
-  if (params.isObstructed) {
-    return params.unobstructedCellCount > 0
-      ? 'Blocked by building — clear area highlighted'
-      : 'Blocked by building (no nearby clear area)';
-  }
-  return 'Moon is above horizon (clear view)';
-}
-
-export function resolveDateInput(value: Date | string | number | null | undefined): Date {
-  if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    return value;
-  }
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = new Date(value);
-    if (!Number.isNaN(parsed.getTime())) {
-      return parsed;
-    }
-  }
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    const parsed = new Date(value);
-    if (!Number.isNaN(parsed.getTime())) {
-      return parsed;
-    }
-  }
-  return new Date();
-}
-
-export function computeIlluminationPct(state: MoonAndSunState): number {
-  const vObs = azimuthAltitudeToEnu(state.azimuthDeg, state.altitudeDeg, 1);
-  const sunDir: Vec3 = [
-    -state.sunLightDirection[0],
-    -state.sunLightDirection[1],
-    -state.sunLightDirection[2],
-  ];
-  const dotObsSun = vObs[0] * sunDir[0] + vObs[1] * sunDir[1] + vObs[2] * sunDir[2];
-  return Math.round(Math.max(0, Math.min(1, (1 - dotObsSun) * 0.5)) * 100);
-}
+export { formatLunarStatusText, resolveDateInput, computeIlluminationPct };
 
 // Stable module-level accessors so deck.gl never invalidates attribute buffers unnecessarily
 const getLineSource = (d: { sourcePosition: [number, number, number] }) => d.sourcePosition;
